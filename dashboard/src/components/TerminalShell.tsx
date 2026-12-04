@@ -488,13 +488,49 @@ export function TerminalShell() {
                               </div>
                             )}
                             <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="truncate text-sm font-bold text-slate-50">{item.symbol}</span>
-                                <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums">
+                                <span
+                                  title="Opportunity Rating (0-100; not a probability of profit)"
+                                  className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums"
+                                >
                                   {item.rank_score.toFixed(0)}
+                                  {item.rank_trajectory?.rank_change != null && item.rank_trajectory.rank_change !== 0 && (
+                                    <span
+                                      className={`ml-1 ${
+                                        item.rank_trajectory.rank_change > 0 ? "text-emerald-400" : "text-rose-400"
+                                      }`}
+                                    >
+                                      {item.rank_trajectory.rank_change > 0 ? "▲" : "▼"}
+                                      {Math.abs(item.rank_trajectory.rank_change).toFixed(0)}
+                                    </span>
+                                  )}
+                                </span>
+                                {item.evidence_quality && (
+                                  <span
+                                    title={`Evidence Quality: ${item.evidence_quality.score.toFixed(0)}/100 (${item.evidence_quality.band})`}
+                                    className={`rounded px-1.5 py-0.5 text-[9px] font-medium ${
+                                      item.evidence_quality.band === "HIGH"
+                                        ? "bg-emerald-500/15 text-emerald-300"
+                                        : item.evidence_quality.band === "MEDIUM"
+                                          ? "bg-sky-500/15 text-sky-300"
+                                          : "bg-slate-800 text-slate-400"
+                                    }`}
+                                  >
+                                    EQ {item.evidence_quality.band}
+                                  </span>
+                                )}
+                                <span className="hidden sm:inline rounded bg-slate-800/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
+                                  {item.market_state}
                                 </span>
                                 {item.safety_status === "WARNINGS" && (
-                                  <AlertTriangle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                                  <span
+                                    title={item.risk_warnings[0] || "Security/market warnings present"}
+                                    className="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1 py-0.5 text-[9px] font-semibold text-rose-300"
+                                  >
+                                    <AlertTriangle className="h-3 w-3 text-rose-400 shrink-0" />
+                                    WARN
+                                  </span>
                                 )}
                                 {item.is_stale && (
                                   <span className="rounded bg-amber-500/15 px-1 text-[9px] font-medium text-amber-300">
@@ -503,7 +539,7 @@ export function TerminalShell() {
                                 )}
                               </div>
                               <div className="flex items-center gap-2 text-[11px] text-slate-400 truncate">
-                                <span className="truncate max-w-[130px]">{item.name}</span>
+                                <span className="truncate max-w-[110px]">{item.name}</span>
                                 <span className="text-slate-600">·</span>
                                 <span className="tabular-nums">MC {fmtUsd(item.market_cap_usd)}</span>
                                 <span className="hidden sm:inline text-slate-600">·</span>

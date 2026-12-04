@@ -289,6 +289,100 @@ export function TokenDetailPanel({
             </div>
           </div>
 
+          {/* 0. Independent Intelligence Summary Strip (Opportunity / Evidence Quality / Risk) */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="rounded-xl border border-slate-800/80 bg-[#0a0f1c] p-2.5">
+              <div className="text-[10px] uppercase tracking-wider text-slate-500">Opportunity Rating</div>
+              <div className="mt-0.5 flex items-baseline gap-1.5 tabular-nums">
+                <span className="text-sm font-bold text-sky-300">{token.rank_score.toFixed(1)}</span>
+                {token.rank_trajectory?.rank_change != null && token.rank_trajectory.rank_change !== 0 && (
+                  <span
+                    className={`text-[11px] font-semibold ${
+                      token.rank_trajectory.rank_change > 0 ? "text-emerald-400" : "text-rose-400"
+                    }`}
+                  >
+                    {token.rank_trajectory.rank_change > 0 ? "+" : ""}
+                    {token.rank_trajectory.rank_change.toFixed(1)}
+                  </span>
+                )}
+              </div>
+              <div className="text-[10px] text-slate-400 truncate">
+                {token.market_state}
+                {token.rank_trajectory?.signal_label && token.rank_trajectory.signal_label !== "INSUFFICIENT_HISTORY"
+                  ? ` · ${token.rank_trajectory.signal_label.replace(/_/g, " ")}`
+                  : ""}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800/80 bg-[#0a0f1c] p-2.5">
+              <div className="text-[10px] uppercase tracking-wider text-slate-500">Evidence Quality</div>
+              <div className="mt-0.5 flex items-baseline gap-1.5 tabular-nums">
+                <span className="text-sm font-bold text-slate-100">
+                  {token.evidence_quality ? `${token.evidence_quality.score.toFixed(0)}/100` : "—"}
+                </span>
+                {token.evidence_quality && (
+                  <span
+                    className={`text-[10px] font-semibold ${
+                      token.evidence_quality.band === "HIGH"
+                        ? "text-emerald-400"
+                        : token.evidence_quality.band === "MEDIUM"
+                          ? "text-sky-300"
+                          : "text-amber-300"
+                    }`}
+                  >
+                    {token.evidence_quality.band}
+                  </span>
+                )}
+              </div>
+              <div className="text-[10px] text-slate-400 truncate">
+                {token.evidence_quality
+                  ? `${token.evidence_quality.completeness_pct.toFixed(0)}% complete · ${token.evidence_quality.freshness_status}`
+                  : "Completeness unmeasured"}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800/80 bg-[#0a0f1c] p-2.5">
+              <div className="text-[10px] uppercase tracking-wider text-slate-500">Risk Assessment</div>
+              <div
+                className={`mt-0.5 text-xs font-semibold truncate ${
+                  token.safety_status === "NO_DETECTED_WARNINGS" || token.safety_status === "VERIFIED_CLEAR"
+                    ? "text-emerald-300"
+                    : token.safety_status === "WARNINGS"
+                      ? "text-rose-300"
+                      : "text-amber-300"
+                }`}
+              >
+                {token.risk_summary?.display_label ||
+                  (token.safety_status === "NO_DETECTED_WARNINGS" || token.safety_status === "VERIFIED_CLEAR"
+                    ? "No detected warnings"
+                    : token.safety_status === "WARNINGS"
+                      ? "Warnings detected"
+                      : "Partial / unknown")}
+              </div>
+              <div className="text-[10px] text-slate-400 truncate">
+                {token.risk_summary
+                  ? `${token.risk_summary.warning_count} warn · ${token.risk_summary.unknown_check_count} unknown · ${token.risk_summary.coverage_pct.toFixed(0)}% cov`
+                  : `${token.risk_warnings.length} warnings`}
+              </div>
+            </div>
+          </div>
+
+          {/* Prominent warning banner (visible without expanding) */}
+          {(token.risk_warnings.length > 0 || (token.conflicting_evidence && token.conflicting_evidence.length > 0)) && (
+            <div className="rounded-xl border border-rose-500/35 bg-rose-950/20 px-3 py-2 text-[11px] text-rose-200 space-y-1">
+              {token.risk_warnings.slice(0, 3).map((w, i) => (
+                <div key={i} className="flex items-start gap-1.5">
+                  <AlertTriangle className="h-3.5 w-3.5 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{w}</span>
+                </div>
+              ))}
+              {(token.conflicting_evidence || []).slice(0, 2).map((c, i) => (
+                <div key={`cf-${i}`} className="flex items-start gap-1.5 text-amber-200">
+                  <HelpCircle className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <span>Conflict: {c}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Real-Time Position Risk Gauge (only shown when holding an active position for this token) */}
           {hasOpenPosition && activePosition && (
             <PositionRiskGauge token={token} position={activePosition} />
@@ -376,8 +470,11 @@ export function TokenDetailPanel({
               {showEvidence ? <ChevronUp className="h-4 w-4 text-slate-400" /> : <ChevronDown className="h-4 w-4 text-slate-400" />}
             </button>
             {showEvidence && (
-              <div className="border-t border-slate-800/80 px-3.5 py-3 space-y-2 text-xs">
-                <p className="text-[11px] text-slate-500">{token.score_disclaimer}</p>
+              <div className="border-t border-slate-800/80 px-3.5 py-3 space-y-3 text-xs">
+                <p className="text-[11px] text-slate-500">
+                  {token.score_disclaimer} ({token.methodology_version || "rank-v2.0"}) · Observed{" "}
+                  {token.observed_at ? new Date(token.observed_at).toLocaleTimeString() : "Unknown"}
+                </p>
                 <div className="grid grid-cols-3 gap-1.5 text-[11px] text-slate-400 tabular-nums">
                   <span>State: {token.score_breakdown.market_state_pts}</span>
                   <span>Vol: {token.score_breakdown.volume_accel_pts}</span>
@@ -386,14 +483,91 @@ export function TokenDetailPanel({
                   <span>Liq: {token.score_breakdown.liquidity_stability_pts}</span>
                   <span>Risk: {token.score_breakdown.risk_adjustment_pts}</span>
                 </div>
-                <ul className="list-disc space-y-1 pl-4 text-slate-300">
-                  {token.rationale.map((r, i) => (
-                    <li key={i}>{r}</li>
-                  ))}
-                </ul>
+
+                {/* Compact real-data Rank History visualization */}
+                {token.rank_trajectory && token.rank_trajectory.history_points.length >= 2 && (
+                  <div className="rounded-lg border border-slate-800/80 bg-[#070b14] p-2.5 space-y-1">
+                    <div className="flex items-center justify-between text-[10px] text-slate-400">
+                      <span>Rank Trajectory ({token.rank_trajectory.history_points.length} real observations)</span>
+                      <span className="tabular-nums">
+                        Threshold ≥{token.rank_trajectory.threshold} ({token.rank_trajectory.consecutive_qualifying_observations} consec)
+                      </span>
+                    </div>
+                    <svg viewBox="0 0 220 44" className="h-11 w-full overflow-visible">
+                      <line x1="0" y1={44 - (token.rank_trajectory.threshold / 100) * 40} x2="220" y2={44 - (token.rank_trajectory.threshold / 100) * 40} stroke="#334155" strokeDasharray="3 3" strokeWidth="1" />
+                      <polyline
+                        fill="none"
+                        stroke="#38bdf8"
+                        strokeWidth="1.75"
+                        points={token.rank_trajectory.history_points
+                          .map((pt, idx, arr) => {
+                            const x = arr.length > 1 ? (idx / (arr.length - 1)) * 212 + 4 : 110;
+                            const y = 42 - (Math.max(0, Math.min(100, pt.rank_score)) / 100) * 38;
+                            return `${x.toFixed(1)},${y.toFixed(1)}`;
+                          })
+                          .join(" ")}
+                      />
+                    </svg>
+                  </div>
+                )}
+
+                {/* Organized Evidence Groups */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                  <div className="rounded-lg border border-slate-800/70 bg-[#070b14] p-2 space-y-0.5">
+                    <div className="font-semibold text-slate-300">Momentum & Volume</div>
+                    <div className="text-slate-400 tabular-nums">
+                      1m: {token.evidence.price_change_1m_pct != null ? fmtPct(Number(token.evidence.price_change_1m_pct)) : "—"} ·
+                      5m: {fmtPct(token.price_change_5m_pct)} ·
+                      15m: {token.evidence.price_change_15m_pct != null ? fmtPct(Number(token.evidence.price_change_15m_pct)) : "—"}
+                    </div>
+                    <div className="text-slate-400 tabular-nums">
+                      Vol Accel: {String(token.evidence.vol_accel_x ?? "—")}x · Candles: {String(token.evidence.candle_count ?? 0)}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800/70 bg-[#070b14] p-2 space-y-0.5">
+                    <div className="font-semibold text-slate-300">Trading Participation & Flow</div>
+                    <div className="text-slate-400 tabular-nums">
+                      Buyers/Sellers: {String(token.evidence.distinct_buyers ?? "—")} / {String(token.evidence.distinct_sellers ?? "—")} wallets
+                    </div>
+                    <div className="text-slate-400 tabular-nums">
+                      Imbalance: {token.evidence.buy_sell_imbalance != null ? Number(token.evidence.buy_sell_imbalance).toFixed(2) : "—"} ·
+                      Net Flow: {token.evidence.net_flow_usd != null ? fmtUsd(Number(token.evidence.net_flow_usd)) : "—"} ·
+                      Lg Sells: {String(token.evidence.large_sell_count ?? 0)}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800/70 bg-[#070b14] p-2 space-y-0.5">
+                    <div className="font-semibold text-slate-300">Liquidity & Trajectory</div>
+                    <div className="text-slate-400 tabular-nums">
+                      Obs Δ: {token.evidence.observed_liq_change_pct != null ? fmtPct(Number(token.evidence.observed_liq_change_pct)) : "—"} ·
+                      Mode: {String(token.evidence.liq_assumption_mode || "unavailable")}
+                    </div>
+                    <div className="text-slate-400 tabular-nums">
+                      Pullbacks: {String(token.evidence.pullback_count ?? 0)} · Snapshots: {String(token.evidence.fresh_snapshot_count ?? token.evidence.snapshot_count ?? 0)}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-800/70 bg-[#070b14] p-2 space-y-0.5">
+                    <div className="font-semibold text-slate-300">Supplemental & Provenance</div>
+                    <div className="text-slate-400 tabular-nums">
+                      Jup Organic: {token.evidence.jup_organic_score != null ? Number(token.evidence.jup_organic_score).toFixed(1) : "—"} ·
+                      Top-10: {token.evidence.top10_holder_pct != null ? `${Number(token.evidence.top10_holder_pct).toFixed(1)}%` : "—"}
+                    </div>
+                    <div className="text-slate-400 truncate">
+                      Sources: {token.discovery_sources.join(", ")}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] font-semibold text-slate-300 mb-1">Supporting & Conflicting Evidence</div>
+                  <ul className="list-disc space-y-1 pl-4 text-slate-300">
+                    {token.rationale.map((r, i) => (
+                      <li key={i}>{r}</li>
+                    ))}
+                  </ul>
+                </div>
                 {token.missing_data.length > 0 && (
-                  <div className="text-[11px] text-slate-500">
-                    Unverified/missing: {token.missing_data.join(", ")}
+                  <div className="text-[11px] text-amber-300/90">
+                    Missing / unverified: {token.missing_data.join(", ")}
                   </div>
                 )}
               </div>
@@ -411,37 +585,72 @@ export function TokenDetailPanel({
                 <span>Risk Assessment</span>
                 <span
                   className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                    token.safety_status === "VERIFIED_CLEAR"
+                    token.safety_status === "NO_DETECTED_WARNINGS" || token.safety_status === "VERIFIED_CLEAR"
                       ? "bg-emerald-500/15 text-emerald-300"
                       : token.safety_status === "WARNINGS"
                         ? "bg-rose-500/15 text-rose-300"
                         : "bg-amber-500/15 text-amber-300"
                   }`}
                 >
-                  {token.safety_status === "VERIFIED_CLEAR" ? (
+                  {token.safety_status === "NO_DETECTED_WARNINGS" || token.safety_status === "VERIFIED_CLEAR" ? (
                     <CheckCircle2 className="h-3 w-3" />
                   ) : token.safety_status === "WARNINGS" ? (
                     <AlertTriangle className="h-3 w-3" />
                   ) : (
                     <HelpCircle className="h-3 w-3" />
                   )}
-                  {token.safety_status}
+                  {token.risk_summary?.display_label ||
+                    (token.safety_status === "NO_DETECTED_WARNINGS" || token.safety_status === "VERIFIED_CLEAR"
+                      ? "No detected warnings"
+                      : token.safety_status)}
                 </span>
               </span>
               {showRisk ? <ChevronUp className="h-4 w-4 text-slate-400" /> : <ChevronDown className="h-4 w-4 text-slate-400" />}
             </button>
             {showRisk && (
-              <div className="border-t border-slate-800/80 px-3.5 py-3 space-y-2 text-xs">
+              <div className="border-t border-slate-800/80 px-3.5 py-3 space-y-2.5 text-xs">
                 {token.safety && (
                   <div className="flex flex-wrap gap-3 text-[11px] text-slate-400">
                     <span>RugCheck: {token.safety.rugcheck_status}</span>
                     <span>Shield: {token.safety.shield_status}</span>
+                    {token.safety.coverage_pct != null && (
+                      <span>Coverage: {token.safety.coverage_pct.toFixed(0)}%</span>
+                    )}
                     {token.safety.top10_holders_pct != null && (
                       <span>Top-10: {token.safety.top10_holders_pct.toFixed(1)}%</span>
                     )}
                     {token.safety.lp_locked_pct != null && (
-                      <span>LP Locked: {token.safety.lp_locked_pct.toFixed(1)}%</span>
+                      <span>Pool LP Locked: {token.safety.lp_locked_pct.toFixed(1)}%</span>
                     )}
+                    {token.safety.checked_at && (
+                      <span>Checked: {new Date(token.safety.checked_at).toLocaleTimeString()}</span>
+                    )}
+                  </div>
+                )}
+                {token.safety?.checks && token.safety.checks.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                    {token.safety.checks.map((chk) => (
+                      <div
+                        key={chk.check_id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/70 bg-[#070b14] px-2.5 py-1.5"
+                        title={chk.detail}
+                      >
+                        <span className="truncate text-slate-300">{chk.label}</span>
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold ${
+                            chk.status === "CLEAR"
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : chk.status === "WARNING"
+                                ? "bg-rose-500/15 text-rose-300"
+                                : chk.status === "NOT_APPLICABLE"
+                                  ? "bg-slate-800 text-slate-400"
+                                  : "bg-amber-500/15 text-amber-300"
+                          }`}
+                        >
+                          {chk.status}
+                        </span>
+                      </div>
+                    ))}
                   </div>
                 )}
                 {token.risk_warnings.length > 0 ? (
@@ -452,8 +661,15 @@ export function TokenDetailPanel({
                   </ul>
                 ) : (
                   <p className="text-slate-400">
-                    {loading ? "Checking RugCheck and Jupiter Shield..." : "No active risk warnings reported."}
+                    {loading
+                      ? "Checking RugCheck and Jupiter Shield..."
+                      : "No active risk warnings reported. Automated checks cannot guarantee a token is safe."}
                   </p>
+                )}
+                {token.safety?.missing_checks && token.safety.missing_checks.length > 0 && (
+                  <div className="text-[11px] text-amber-300/90">
+                    Missing/unverified checks: {token.safety.missing_checks.join(", ")}
+                  </div>
                 )}
               </div>
             )}

@@ -15,8 +15,11 @@ ProviderRuntimeState = Literal[
     "unavailable",
 ]
 
-SafetyStatus = Literal["VERIFIED_CLEAR", "WARNINGS", "PARTIAL", "UNKNOWN"]
+SafetyStatus = Literal["NO_DETECTED_WARNINGS", "VERIFIED_CLEAR", "WARNINGS", "PARTIAL", "UNKNOWN"]
+RiskCheckStatus = Literal["CLEAR", "WARNING", "UNKNOWN", "UNAVAILABLE", "STALE", "NOT_APPLICABLE"]
 OutcomeHorizonStatus = Literal["PENDING", "OBSERVED", "MISSING"]
+RANKING_METHODOLOGY_VERSION = "rank-v2.0"
+EVIDENCE_QUALITY_METHODOLOGY_VERSION = "eq-v1.0"
 
 
 class CandidateToken(BaseModel):
@@ -59,15 +62,53 @@ class CandidateToken(BaseModel):
     observed_at: str = ""
 
 
+class EvidenceProvenance(BaseModel):
+    """Per-source evidence provenance, freshness, coverage, and validation state."""
+
+    category: str
+    provider: str
+    mint: str = ""
+    pool_address: str = ""
+    observation_timestamp: Optional[str] = None
+    fetch_timestamp: Optional[str] = None
+    observation_window: Optional[str] = None
+    cache_age_seconds: Optional[float] = None
+    freshness_status: Literal["FRESH", "STALE", "EXPIRED", "UNKNOWN", "UNAVAILABLE"] = "UNAVAILABLE"
+    coverage: Optional[dict[str, Any]] = None
+    validation_status: Literal["VALID", "PARTIAL", "INVALID", "UNAVAILABLE"] = "UNAVAILABLE"
+    missing_or_unavailable_reason: Optional[str] = None
+
+
+class RiskCheckResult(BaseModel):
+    """Explicit individual security/risk check result with provenance and applicability."""
+
+    check_id: str
+    label: str
+    status: RiskCheckStatus = "UNKNOWN"
+    severity: Literal["NONE", "INFO", "WARNING", "CRITICAL"] = "NONE"
+    provider: str = ""
+    detail: str = ""
+    value: Optional[Any] = None
+    pool_address: Optional[str] = None
+    observed_at: Optional[str] = None
+
+
 class SafetyReport(BaseModel):
     """Non-executing token safety & structural risk intelligence summary."""
 
     mint: str
     status: SafetyStatus = "UNKNOWN"
+    display_label: str = "Safety unknown"
     passed: bool = False
     reasons: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     missing_checks: list[str] = Field(default_factory=list)
+    checks: list[RiskCheckResult] = Field(default_factory=list)
+    coverage_pct: float = 0.0
+    holder_classification_available: bool = False
+    selected_pool_address: Optional[str] = None
+    lp_lock_applicability: Literal["APPLICABLE", "NOT_APPLICABLE", "UNKNOWN"] = "UNKNOWN"
+    providers_checked: list[str] = Field(default_factory=list)
     rugcheck_status: Literal["OK", "UNAVAILABLE", "NOT_CHECKED"] = "NOT_CHECKED"
     shield_status: Literal["OK", "UNAVAILABLE", "NOT_CHECKED"] = "NOT_CHECKED"
     transient_error: bool = False
@@ -75,6 +116,7 @@ class SafetyReport(BaseModel):
     rugcheck_score: Optional[float] = None
     top10_holders_pct: Optional[float] = None
     lp_locked_pct: Optional[float] = None
+    disclaimer: str = "Automated checks cannot guarantee a token is safe or incapable of rugging."
 
 
 class ScoreBreakdown(BaseModel):
@@ -87,6 +129,68 @@ class ScoreBreakdown(BaseModel):
     liquidity_stability_pts: float = 0.0
     recency_pts: float = 0.0
     risk_adjustment_pts: float = 0.0
+
+
+class EvidenceQualitySummary(BaseModel):
+    """Independent deterministic measure of evidence completeness, freshness, and consistency."""
+
+    score: float = 0.0
+    band: Literal["HIGH", "MEDIUM", "LOW", "INSUFFICIENT"] = "INSUFFICIENT"
+    completeness_pct: float = 0.0
+    freshness_status: Literal["FRESH", "PARTIAL", "STALE", "UNKNOWN"] = "UNKNOWN"
+    consistency_status: Literal["CONSISTENT", "CONFLICTING", "UNVERIFIED"] = "UNVERIFIED"
+    present_categories: list[str] = Field(default_factory=list)
+    missing_categories: list[str] = Field(default_factory=list)
+    stale_categories: list[str] = Field(default_factory=list)
+    methodology_version: str = EVIDENCE_QUALITY_METHODOLOGY_VERSION
+    inputs_summary: dict[str, Any] = Field(default_factory=dict)
+    disclaimer: str = (
+        "Deterministic measure of data completeness, freshness, and consistency; "
+        "not a probability of profit or safety."
+    )
+
+
+class RiskSummary(BaseModel):
+    """Independent summary of detected security/market warnings and unknown checks."""
+
+    status: SafetyStatus = "UNKNOWN"
+    display_label: str = "Safety unknown"
+    warning_count: int = 0
+    critical_warning_count: int = 0
+    unknown_check_count: int = 0
+    unavailable_check_count: int = 0
+    coverage_pct: float = 0.0
+    disclaimer: str = "Security checks reflect provider-reported findings only; not a guarantee of safety."
+
+
+class RankTrajectorySummary(BaseModel):
+    """Advisory, non-executing rank trajectory and threshold-crossing intelligence."""
+
+    previous_rank_score: Optional[float] = None
+    current_rank_score: Optional[float] = None
+    rank_change: Optional[float] = None
+    previous_observed_at: Optional[str] = None
+    current_observed_at: Optional[str] = None
+    history_count: int = 0
+    consecutive_qualifying_observations: int = 0
+    threshold: float = 65.0
+    threshold_operator: Literal[">="] = ">="
+    qualifies_threshold: bool = False
+    threshold_crossing: Literal["UPWARD", "DOWNWARD", "NONE"] = "NONE"
+    market_state_transition: Optional[str] = None
+    signal_label: Literal[
+        "RISING_ACTIVITY",
+        "SUSTAINED_ACTIVITY",
+        "COOLING_ACTIVITY",
+        "DETERIORATING_EVIDENCE",
+        "RISK_WARNING_EMERGING",
+        "INSUFFICIENT_HISTORY",
+        "NEUTRAL",
+    ] = "INSUFFICIENT_HISTORY"
+    enrichment_induced_change: bool = False
+    methodology_version: str = RANKING_METHODOLOGY_VERSION
+    advisory_only: Literal[True] = True
+    history_points: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class RankedTokenItem(BaseModel):
@@ -125,14 +229,22 @@ class RankedTokenItem(BaseModel):
     is_stale: bool = False
 
     # Deterministic opportunity ranking (explicitly not a probability of profit)
+    methodology_version: str = RANKING_METHODOLOGY_VERSION
     rank_score: float = 0.0
     score_disclaimer: str = "Deterministic market-activity rank (0-100); not a probability of profit."
     score_breakdown: ScoreBreakdown = Field(default_factory=ScoreBreakdown)
     market_state: str = "INSUFFICIENT_EVIDENCE"
     rationale: list[str] = Field(default_factory=list)
     evidence: dict[str, Any] = Field(default_factory=dict)
+    conflicting_evidence: list[str] = Field(default_factory=list)
     risk_warnings: list[str] = Field(default_factory=list)
     missing_data: list[str] = Field(default_factory=list)
+
+    # Independent evidence-quality, risk, provenance, and rank trajectory summaries
+    evidence_quality: EvidenceQualitySummary = Field(default_factory=EvidenceQualitySummary)
+    risk_summary: RiskSummary = Field(default_factory=RiskSummary)
+    evidence_provenance: dict[str, EvidenceProvenance] = Field(default_factory=dict)
+    rank_trajectory: Optional[RankTrajectorySummary] = None
 
     # Non-executing safety intelligence
     safety_status: SafetyStatus = "UNKNOWN"
@@ -209,18 +321,41 @@ class RecommendationOutcomeItem(BaseModel):
     pair_address: str = ""
     rank_score: Optional[float] = None
     market_state: Optional[str] = None
+    methodology_version: str = "rank-v1.0"
+    enrollment_band: Optional[str] = None
+    enrollment_reason: Optional[str] = None
+    evidence_quality_score: Optional[float] = None
+    evidence_quality_band: Optional[str] = None
+    safety_status: Optional[str] = None
     baseline_price_usd: Optional[float] = None
+    baseline_price_source: Optional[str] = None
     baseline_mc_usd: Optional[float] = None
     baseline_liq_usd: Optional[float] = None
     recommended_at: str
     return_1m_pct: Optional[float] = None
     status_1m: OutcomeHorizonStatus = "PENDING"
+    observed_at_1m: Optional[str] = None
+    elapsed_seconds_1m: Optional[float] = None
+    timing_deviation_seconds_1m: Optional[float] = None
+    observed_price_source_1m: Optional[str] = None
     return_5m_pct: Optional[float] = None
     status_5m: OutcomeHorizonStatus = "PENDING"
+    observed_at_5m: Optional[str] = None
+    elapsed_seconds_5m: Optional[float] = None
+    timing_deviation_seconds_5m: Optional[float] = None
+    observed_price_source_5m: Optional[str] = None
     return_15m_pct: Optional[float] = None
     status_15m: OutcomeHorizonStatus = "PENDING"
+    observed_at_15m: Optional[str] = None
+    elapsed_seconds_15m: Optional[float] = None
+    timing_deviation_seconds_15m: Optional[float] = None
+    observed_price_source_15m: Optional[str] = None
     return_30m_pct: Optional[float] = None
     status_30m: OutcomeHorizonStatus = "PENDING"
+    observed_at_30m: Optional[str] = None
+    elapsed_seconds_30m: Optional[float] = None
+    timing_deviation_seconds_30m: Optional[float] = None
+    observed_price_source_30m: Optional[str] = None
     mfe_pct: Optional[float] = None
     mae_pct: Optional[float] = None
     finalized: bool = False

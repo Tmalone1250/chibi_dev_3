@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional
 import httpx
 from fastapi import APIRouter, HTTPException, Query
 
+from chibi.discovery.outcomes import compute_outcome_analytics
 from chibi.discovery.pipeline import DiscoveryPipeline
 from chibi.domain.models import (
     DiscoveryListResponse,
@@ -171,5 +172,13 @@ def build_discovery_router(
     ) -> list[RecommendationOutcomeItem]:
         rows = db.list_outcomes(mint=mint, limit=limit)
         return [RecommendationOutcomeItem.model_validate(r) for r in rows]
+
+    @router.get("/recommendations/analytics")
+    def recommendation_outcome_analytics(
+        methodology_version: Optional[str] = Query(default=None),
+        limit: int = Query(default=2000, ge=1, le=5000),
+    ) -> dict[str, Any]:
+        rows = db.list_outcomes_for_analytics(limit=limit)
+        return compute_outcome_analytics(rows, methodology_version=methodology_version)
 
     return router

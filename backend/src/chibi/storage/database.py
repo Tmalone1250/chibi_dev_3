@@ -240,6 +240,36 @@ class TerminalDatabase:
                 "ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS published_at VARCHAR",
                 "ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS outcome_enrollment_status VARCHAR DEFAULT 'ENROLLED'",
                 "ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS outcome_id VARCHAR",
+                "ALTER TABLE token_observations ADD COLUMN IF NOT EXISTS methodology_version VARCHAR DEFAULT 'rank-v1.0'",
+                "ALTER TABLE token_observations ADD COLUMN IF NOT EXISTS evidence_quality_json VARCHAR",
+                "ALTER TABLE token_observations ADD COLUMN IF NOT EXISTS risk_summary_json VARCHAR",
+                "ALTER TABLE token_observations ADD COLUMN IF NOT EXISTS evidence_provenance_json VARCHAR",
+                "ALTER TABLE token_observations ADD COLUMN IF NOT EXISTS rank_trajectory_json VARCHAR",
+                "ALTER TABLE token_observations ADD COLUMN IF NOT EXISTS conflicting_evidence_json VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS methodology_version VARCHAR DEFAULT 'rank-v1.0'",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS enrollment_band VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS enrollment_reason VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS evidence_quality_score DOUBLE",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS evidence_quality_band VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS safety_status VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS baseline_price_source VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS threshold_crossing VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS observed_at_1m VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS elapsed_seconds_1m DOUBLE",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS timing_deviation_seconds_1m DOUBLE",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS observed_price_source_1m VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS observed_at_5m VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS elapsed_seconds_5m DOUBLE",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS timing_deviation_seconds_5m DOUBLE",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS observed_price_source_5m VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS observed_at_15m VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS elapsed_seconds_15m DOUBLE",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS timing_deviation_seconds_15m DOUBLE",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS observed_price_source_15m VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS observed_at_30m VARCHAR",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS elapsed_seconds_30m DOUBLE",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS timing_deviation_seconds_30m DOUBLE",
+                "ALTER TABLE recommendation_outcomes ADD COLUMN IF NOT EXISTS observed_price_source_30m VARCHAR",
             ):
                 self._conn.execute(col_sql)
 
@@ -523,7 +553,9 @@ class TerminalDatabase:
             discovery_source, discovery_sources_json, is_new_discovery,
             market_state, rank_score, score_breakdown_json, rationale_json,
             evidence_json, risk_warnings_json, missing_data_json,
-            safety_status, safety_json, observed_at, updated_at
+            safety_status, safety_json, observed_at, updated_at,
+            methodology_version, evidence_quality_json, risk_summary_json,
+            evidence_provenance_json, rank_trajectory_json, conflicting_evidence_json
         ) VALUES (
             ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?,
@@ -534,7 +566,8 @@ class TerminalDatabase:
             ?, ?, ?,
             ?, ?, ?, ?,
             ?, ?, ?,
-            ?, ?, ?, ?
+            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?
         )
         ON CONFLICT (mint) DO UPDATE SET
             symbol = excluded.symbol,
@@ -574,7 +607,13 @@ class TerminalDatabase:
             safety_status = excluded.safety_status,
             safety_json = COALESCE(excluded.safety_json, token_observations.safety_json),
             observed_at = excluded.observed_at,
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            methodology_version = excluded.methodology_version,
+            evidence_quality_json = excluded.evidence_quality_json,
+            risk_summary_json = excluded.risk_summary_json,
+            evidence_provenance_json = excluded.evidence_provenance_json,
+            rank_trajectory_json = excluded.rank_trajectory_json,
+            conflicting_evidence_json = excluded.conflicting_evidence_json
     """
 
     @staticmethod
@@ -619,6 +658,12 @@ class TerminalDatabase:
             json.dumps(obs["safety"]) if obs.get("safety") is not None else None,
             obs.get("observed_at") or now_iso,
             now_iso,
+            obs.get("methodology_version", "rank-v2.0"),
+            json.dumps(obs.get("evidence_quality")) if obs.get("evidence_quality") is not None else None,
+            json.dumps(obs.get("risk_summary")) if obs.get("risk_summary") is not None else None,
+            json.dumps(obs.get("evidence_provenance")) if obs.get("evidence_provenance") is not None else None,
+            json.dumps(obs.get("rank_trajectory")) if obs.get("rank_trajectory") is not None else None,
+            json.dumps(obs.get("conflicting_evidence") or []),
         ]
 
     def upsert_token_observation(self, obs: dict[str, Any]) -> None:
@@ -645,6 +690,19 @@ class TerminalDatabase:
         raw["risk_warnings"] = _loads_json(raw.pop("risk_warnings_json", None), [])
         raw["missing_data"] = _loads_json(raw.pop("missing_data_json", None), [])
         raw["safety"] = _loads_json(raw.pop("safety_json", None), None)
+        eq = _loads_json(raw.pop("evidence_quality_json", None), None)
+        if eq is not None:
+            raw["evidence_quality"] = eq
+        rs = _loads_json(raw.pop("risk_summary_json", None), None)
+        if rs is not None:
+            raw["risk_summary"] = rs
+        ep = _loads_json(raw.pop("evidence_provenance_json", None), None)
+        if ep is not None:
+            raw["evidence_provenance"] = ep
+        rt = _loads_json(raw.pop("rank_trajectory_json", None), None)
+        if rt is not None:
+            raw["rank_trajectory"] = rt
+        raw["conflicting_evidence"] = _loads_json(raw.pop("conflicting_evidence_json", None), [])
         return raw
 
     def list_token_observations(self, *, limit: int = 200) -> list[dict[str, Any]]:
@@ -883,35 +941,65 @@ class TerminalDatabase:
         INSERT INTO recommendation_outcomes (
             id, recommendation_id, mint, symbol, pair_address,
             rank_score, market_state,
+            methodology_version, enrollment_band, enrollment_reason,
+            evidence_quality_score, evidence_quality_band, safety_status,
+            baseline_price_source, threshold_crossing,
             baseline_price_usd, baseline_mc_usd, baseline_liq_usd, recommended_at,
             price_1m_usd, return_1m_pct, status_1m,
+            observed_at_1m, elapsed_seconds_1m, timing_deviation_seconds_1m, observed_price_source_1m,
             price_5m_usd, return_5m_pct, status_5m,
+            observed_at_5m, elapsed_seconds_5m, timing_deviation_seconds_5m, observed_price_source_5m,
             price_15m_usd, return_15m_pct, status_15m,
+            observed_at_15m, elapsed_seconds_15m, timing_deviation_seconds_15m, observed_price_source_15m,
             price_30m_usd, return_30m_pct, status_30m,
+            observed_at_30m, elapsed_seconds_30m, timing_deviation_seconds_30m, observed_price_source_30m,
             mfe_pct, mae_pct, finalized, last_checked_at
         ) VALUES (
             ?, ?, ?, ?, ?,
             ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?,
             ?, ?, ?, ?,
             ?, ?, ?,
+            ?, ?, ?, ?,
             ?, ?, ?,
+            ?, ?, ?, ?,
             ?, ?, ?,
+            ?, ?, ?, ?,
             ?, ?, ?,
+            ?, ?, ?, ?,
             ?, ?, ?, ?
         )
         ON CONFLICT (id) DO UPDATE SET
             price_1m_usd = excluded.price_1m_usd,
             return_1m_pct = excluded.return_1m_pct,
             status_1m = excluded.status_1m,
+            observed_at_1m = excluded.observed_at_1m,
+            elapsed_seconds_1m = excluded.elapsed_seconds_1m,
+            timing_deviation_seconds_1m = excluded.timing_deviation_seconds_1m,
+            observed_price_source_1m = excluded.observed_price_source_1m,
             price_5m_usd = excluded.price_5m_usd,
             return_5m_pct = excluded.return_5m_pct,
             status_5m = excluded.status_5m,
+            observed_at_5m = excluded.observed_at_5m,
+            elapsed_seconds_5m = excluded.elapsed_seconds_5m,
+            timing_deviation_seconds_5m = excluded.timing_deviation_seconds_5m,
+            observed_price_source_5m = excluded.observed_price_source_5m,
             price_15m_usd = excluded.price_15m_usd,
             return_15m_pct = excluded.return_15m_pct,
             status_15m = excluded.status_15m,
+            observed_at_15m = excluded.observed_at_15m,
+            elapsed_seconds_15m = excluded.elapsed_seconds_15m,
+            timing_deviation_seconds_15m = excluded.timing_deviation_seconds_15m,
+            observed_price_source_15m = excluded.observed_price_source_15m,
             price_30m_usd = excluded.price_30m_usd,
             return_30m_pct = excluded.return_30m_pct,
             status_30m = excluded.status_30m,
+            observed_at_30m = excluded.observed_at_30m,
+            elapsed_seconds_30m = excluded.elapsed_seconds_30m,
+            timing_deviation_seconds_30m = excluded.timing_deviation_seconds_30m,
+            observed_price_source_30m = excluded.observed_price_source_30m,
             mfe_pct = excluded.mfe_pct,
             mae_pct = excluded.mae_pct,
             finalized = excluded.finalized,
@@ -928,6 +1016,14 @@ class TerminalDatabase:
             rec.get("pair_address", ""),
             rec.get("rank_score"),
             rec.get("market_state"),
+            rec.get("methodology_version", "rank-v2.0"),
+            rec.get("enrollment_band"),
+            rec.get("enrollment_reason"),
+            rec.get("evidence_quality_score"),
+            rec.get("evidence_quality_band"),
+            rec.get("safety_status"),
+            rec.get("baseline_price_source"),
+            rec.get("threshold_crossing"),
             rec.get("baseline_price_usd"),
             rec.get("baseline_mc_usd"),
             rec.get("baseline_liq_usd"),
@@ -935,15 +1031,31 @@ class TerminalDatabase:
             rec.get("price_1m_usd"),
             rec.get("return_1m_pct"),
             rec.get("status_1m", "PENDING"),
+            rec.get("observed_at_1m"),
+            rec.get("elapsed_seconds_1m"),
+            rec.get("timing_deviation_seconds_1m"),
+            rec.get("observed_price_source_1m"),
             rec.get("price_5m_usd"),
             rec.get("return_5m_pct"),
             rec.get("status_5m", "PENDING"),
+            rec.get("observed_at_5m"),
+            rec.get("elapsed_seconds_5m"),
+            rec.get("timing_deviation_seconds_5m"),
+            rec.get("observed_price_source_5m"),
             rec.get("price_15m_usd"),
             rec.get("return_15m_pct"),
             rec.get("status_15m", "PENDING"),
+            rec.get("observed_at_15m"),
+            rec.get("elapsed_seconds_15m"),
+            rec.get("timing_deviation_seconds_15m"),
+            rec.get("observed_price_source_15m"),
             rec.get("price_30m_usd"),
             rec.get("return_30m_pct"),
             rec.get("status_30m", "PENDING"),
+            rec.get("observed_at_30m"),
+            rec.get("elapsed_seconds_30m"),
+            rec.get("timing_deviation_seconds_30m"),
+            rec.get("observed_price_source_30m"),
             rec.get("mfe_pct"),
             rec.get("mae_pct"),
             bool(rec.get("finalized", False)),
@@ -1010,6 +1122,15 @@ class TerminalDatabase:
         with self._lock:
             cur = self._conn.execute(
                 "SELECT * FROM recommendation_outcomes WHERE finalized = FALSE ORDER BY recommended_at DESC LIMIT ?",
+                [int(limit)],
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    def list_outcomes_for_analytics(self, *, limit: int = 2000) -> list[dict[str, Any]]:
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT * FROM recommendation_outcomes ORDER BY recommended_at DESC LIMIT ?",
                 [int(limit)],
             )
             cols = [d[0] for d in cur.description]

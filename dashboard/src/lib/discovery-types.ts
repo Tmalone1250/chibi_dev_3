@@ -6,7 +6,8 @@ export type ProviderRuntimeState =
   | "rate_limited"
   | "unavailable";
 
-export type SafetyStatus = "VERIFIED_CLEAR" | "WARNINGS" | "PARTIAL" | "UNKNOWN";
+export type SafetyStatus = "NO_DETECTED_WARNINGS" | "VERIFIED_CLEAR" | "WARNINGS" | "PARTIAL" | "UNKNOWN";
+export type RiskCheckStatus = "CLEAR" | "WARNING" | "UNKNOWN" | "UNAVAILABLE" | "STALE" | "NOT_APPLICABLE";
 
 export interface DatabaseHealth {
   status: "ok" | "error";
@@ -59,13 +60,104 @@ export interface ProvidersHealthResponse {
   providers: ProviderStatus[];
 }
 
+export interface RiskCheckResult {
+  check_id: string;
+  label: string;
+  status: RiskCheckStatus;
+  severity: "NONE" | "INFO" | "WARNING" | "CRITICAL";
+  provider: string;
+  detail: string;
+  value?: unknown;
+  pool_address?: string | null;
+  observed_at?: string | null;
+}
+
+export interface EvidenceProvenance {
+  category: string;
+  provider: string;
+  mint: string;
+  pool_address: string;
+  observation_timestamp?: string | null;
+  fetch_timestamp?: string | null;
+  observation_window?: string | null;
+  cache_age_seconds?: number | null;
+  freshness_status: "FRESH" | "STALE" | "EXPIRED" | "UNKNOWN" | "UNAVAILABLE";
+  coverage?: Record<string, unknown> | null;
+  validation_status: "VALID" | "PARTIAL" | "INVALID" | "UNAVAILABLE";
+  missing_or_unavailable_reason?: string | null;
+}
+
+export interface EvidenceQualitySummary {
+  score: number;
+  band: "HIGH" | "MEDIUM" | "LOW" | "INSUFFICIENT";
+  completeness_pct: number;
+  freshness_status: "FRESH" | "PARTIAL" | "STALE" | "UNKNOWN";
+  consistency_status: "CONSISTENT" | "CONFLICTING" | "UNVERIFIED";
+  present_categories: string[];
+  missing_categories: string[];
+  stale_categories: string[];
+  methodology_version: string;
+  inputs_summary?: Record<string, unknown>;
+  disclaimer: string;
+}
+
+export interface RiskSummary {
+  status: SafetyStatus;
+  display_label: string;
+  warning_count: number;
+  critical_warning_count: number;
+  unknown_check_count: number;
+  unavailable_check_count: number;
+  coverage_pct: number;
+  disclaimer: string;
+}
+
+export interface RankTrajectorySummary {
+  previous_rank_score?: number | null;
+  current_rank_score?: number | null;
+  rank_change?: number | null;
+  previous_observed_at?: string | null;
+  current_observed_at?: string | null;
+  history_count: number;
+  consecutive_qualifying_observations: number;
+  threshold: number;
+  threshold_operator: ">=";
+  qualifies_threshold: boolean;
+  threshold_crossing: "UPWARD" | "DOWNWARD" | "NONE";
+  market_state_transition?: string | null;
+  signal_label:
+    | "RISING_ACTIVITY"
+    | "SUSTAINED_ACTIVITY"
+    | "COOLING_ACTIVITY"
+    | "DETERIORATING_EVIDENCE"
+    | "RISK_WARNING_EMERGING"
+    | "INSUFFICIENT_HISTORY"
+    | "NEUTRAL";
+  enrichment_induced_change: boolean;
+  methodology_version: string;
+  advisory_only: true;
+  history_points: Array<{
+    ts: string;
+    rank_score: number;
+    market_state: string;
+    methodology_version: string;
+  }>;
+}
+
 export interface SafetyReport {
   mint: string;
   status: SafetyStatus;
+  display_label?: string;
   passed: boolean;
   reasons: string[];
   warnings: string[];
   missing_checks: string[];
+  checks?: RiskCheckResult[];
+  coverage_pct?: number;
+  holder_classification_available?: boolean;
+  selected_pool_address?: string | null;
+  lp_lock_applicability?: "APPLICABLE" | "NOT_APPLICABLE" | "UNKNOWN";
+  providers_checked?: string[];
   rugcheck_status: "OK" | "UNAVAILABLE" | "NOT_CHECKED";
   shield_status: "OK" | "UNAVAILABLE" | "NOT_CHECKED";
   transient_error: boolean;
@@ -73,6 +165,7 @@ export interface SafetyReport {
   rugcheck_score?: number | null;
   top10_holders_pct?: number | null;
   lp_locked_pct?: number | null;
+  disclaimer?: string;
 }
 
 export interface ScoreBreakdown {
@@ -115,15 +208,22 @@ export interface RankedTokenItem {
   is_new_discovery: boolean;
   observed_at: string;
   data_age_seconds?: number | null;
+  freshness_status?: "FRESH" | "STALE" | "UNKNOWN";
   is_stale: boolean;
+  methodology_version?: string;
   rank_score: number;
   score_disclaimer: string;
   score_breakdown: ScoreBreakdown;
   market_state: string;
   rationale: string[];
   evidence: Record<string, unknown>;
+  conflicting_evidence?: string[];
   risk_warnings: string[];
   missing_data: string[];
+  evidence_quality?: EvidenceQualitySummary;
+  risk_summary?: RiskSummary;
+  evidence_provenance?: Record<string, EvidenceProvenance>;
+  rank_trajectory?: RankTrajectorySummary | null;
   safety_status: SafetyStatus;
   safety?: SafetyReport | null;
   in_watchlist: boolean;
@@ -209,4 +309,36 @@ export interface WatchlistItem {
   added_at: string;
   updated_at: string;
   latest?: RankedTokenItem | null;
+}
+
+export interface OutcomeAnalyticsGroup {
+  sample_count: number;
+  horizons: Record<
+    string,
+    {
+      observed_count: number;
+      missing_count: number;
+      pending_count: number;
+      coverage_pct: number;
+      median_return_pct?: number | null;
+      mean_return_pct?: number | null;
+      positive_return_freq_pct?: number | null;
+    }
+  >;
+  median_mfe_pct?: number | null;
+  median_mae_pct?: number | null;
+  severe_drawdown_freq_pct?: number | null;
+}
+
+export interface OutcomeAnalyticsResponse {
+  total_outcomes: number;
+  methodology_filter?: string | null;
+  methodology_cohorts: Record<string, number>;
+  overall: OutcomeAnalyticsGroup;
+  by_score_band: Record<string, OutcomeAnalyticsGroup>;
+  by_market_state: Record<string, OutcomeAnalyticsGroup>;
+  by_evidence_quality: Record<string, OutcomeAnalyticsGroup>;
+  by_risk_category: Record<string, OutcomeAnalyticsGroup>;
+  upward_threshold_crossings: OutcomeAnalyticsGroup;
+  sampling_limitations: string[];
 }

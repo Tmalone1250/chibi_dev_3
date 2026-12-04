@@ -88,10 +88,19 @@ class TerminalConfig(BaseSettings):
     DISCOVERY_POLL_SECONDS: float = Field(default=30.0, ge=5.0, le=600.0)
     DISCOVERY_MAX_CANDIDATES: int = Field(default=120, ge=10, le=500)
     DISCOVERY_STALE_SECONDS: float = Field(default=180.0, ge=30.0, le=3600.0)
-    OUTCOME_POLL_SECONDS: float = Field(default=60.0, ge=10.0, le=600.0)
+    OUTCOME_POLL_SECONDS: float = Field(default=30.0, ge=10.0, le=600.0)
     SAFETY_CACHE_TTL_SECONDS: float = Field(default=300.0, ge=10.0, le=3600.0)
     SAFETY_MAX_TOP10_HOLDERS_PCT: float = Field(default=35.0, ge=1.0, le=100.0)
     SAFETY_MIN_LP_LOCKED_PCT: float = Field(default=50.0, ge=0.0, le=100.0)
+
+    # --- Evidence Freshness & Signal Integrity ---
+    EVIDENCE_SNAPSHOT_MAX_AGE_SECONDS: float = Field(default=180.0, ge=15.0, le=3600.0)
+    EVIDENCE_OHLCV_MAX_AGE_SECONDS: float = Field(default=120.0, ge=15.0, le=3600.0)
+    EVIDENCE_TXS_MAX_AGE_SECONDS: float = Field(default=150.0, ge=15.0, le=3600.0)
+    EVIDENCE_HOLDERS_MAX_AGE_SECONDS: float = Field(default=600.0, ge=30.0, le=7200.0)
+    EVIDENCE_SAFETY_MAX_AGE_SECONDS: float = Field(default=300.0, ge=30.0, le=3600.0)
+    EVIDENCE_HELIUS_MAX_AGE_SECONDS: float = Field(default=180.0, ge=15.0, le=3600.0)
+    SIGNAL_RANK_THRESHOLD: float = Field(default=65.0, ge=0.0, le=100.0)
 
     # --- Birdeye (Lite budget: 2,500,000 CU/month) ---
     BIRDEYE_ENABLED: bool = True

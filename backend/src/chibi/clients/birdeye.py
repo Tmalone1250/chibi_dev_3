@@ -16,6 +16,8 @@ import httpx
 from chibi.clients.ohlcv import (
     Candle,
     OhlcvFetchResult,
+    evaluate_ohlcv_provenance,
+    normalize_and_filter_candles,
     parse_retry_after_seconds,
 )
 from chibi.config import TerminalConfig
@@ -105,8 +107,43 @@ def parse_birdeye_ohlcv_v3(payload: Any) -> tuple[list[Candle], Optional[str]]:
     return parsed, None
 
 
-def summarize_birdeye_trades(items: list[dict[str, Any]], *, now_ts: Optional[float] = None) -> dict[str, Any]:
-    """Compute real swap flow, distinct wallet participation, and large-sell metrics from Birdeye /defi/txs/pair."""
+def _determine_token_relative_side(tx: dict[str, Any], mint: str) -> Optional[str]:
+    """Determine buy/sell orientation relative to target token `mint` when base/quote or from/to are present."""
+    raw_side = str(tx.get("side") or tx.get("txType") or "").strip().lower()
+    if mint:
+        from_obj = tx.get("from") if isinstance(tx.get("from"), dict) else {}
+        to_obj = tx.get("to") if isinstance(tx.get("to"), dict) else {}
+        from_addr = str(from_obj.get("address") or "").strip()
+        to_addr = str(to_obj.get("address") or "").strip()
+        if from_addr == mint and to_addr != mint:
+            return "sell"
+        if to_addr == mint and from_addr != mint:
+            return "buy"
+
+        base_obj = tx.get("base") if isinstance(tx.get("base"), dict) else {}
+        quote_obj = tx.get("quote") if isinstance(tx.get("quote"), dict) else {}
+        base_addr = str(base_obj.get("address") or "").strip()
+        quote_addr = str(quote_obj.get("address") or "").strip()
+        if quote_addr == mint and base_addr and base_addr != mint:
+            # Pool-relative side is inverted relative to quote token
+            if raw_side == "buy":
+                return "sell"
+            if raw_side == "sell":
+                return "buy"
+    if raw_side in ("buy", "sell"):
+        return raw_side
+    return None
+
+
+def summarize_birdeye_trades(
+    items: list[dict[str, Any]],
+    *,
+    mint: str = "",
+    pair_address: str = "",
+    requested_limit: int = 50,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    """Compute validated, chronologically ordered swap flow from a bounded Birdeye /defi/txs/pair sample."""
     now = time.time() if now_ts is None else now_ts
     buys_count = 0
     sells_count = 0
@@ -114,26 +151,39 @@ def summarize_birdeye_trades(items: list[dict[str, Any]], *, now_ts: Optional[fl
     sell_vol_usd = 0.0
     buyers: set[str] = set()
     sellers: set[str] = set()
-    buy_sizes: list[float] = []
-    sell_sizes: list[float] = []
+    chronological_sizes: list[tuple[int, int, float]] = []
     large_sell_count = 0
     large_sell_usd = 0.0
+    earliest_tx_ts = 0
     latest_tx_ts = 0
+    duplicate_count = 0
+    invalid_count = 0
+    seen_keys: set[str] = set()
 
-    for tx in items:
+    for idx, tx in enumerate(items):
         if not isinstance(tx, dict):
+            invalid_count += 1
             continue
-        side = str(tx.get("side") or tx.get("txType") or "").lower()
-        if side not in ("buy", "sell"):
-            continue
-        owner = str(tx.get("owner") or "").strip()
-        ts = int(_safe_float(tx.get("blockUnixTime"), 0.0))
-        if ts > latest_tx_ts:
-            latest_tx_ts = ts
 
+        # Pool identity check when pool address is reported on item
+        tx_pool = str(tx.get("poolId") or tx.get("pairAddress") or "").strip()
+        if pair_address and tx_pool and tx_pool != pair_address:
+            invalid_count += 1
+            continue
+
+        ts = int(_safe_float(tx.get("blockUnixTime"), 0.0))
+        if ts <= 0 or ts > int(now + 30.0):
+            invalid_count += 1
+            continue
+
+        side = _determine_token_relative_side(tx, mint)
+        if side not in ("buy", "sell"):
+            invalid_count += 1
+            continue
+
+        owner = str(tx.get("owner") or "").strip()
         usd_val = _safe_float(tx.get("volumeUSD"), 0.0)
         if usd_val <= 0.0:
-            # Derive from base/quote uiAmount * nearestPrice if volumeUSD is absent
             base = tx.get("base") or {}
             quote = tx.get("quote") or {}
             b_amt = abs(_safe_float(base.get("uiAmount"), 0.0))
@@ -141,36 +191,66 @@ def summarize_birdeye_trades(items: list[dict[str, Any]], *, now_ts: Optional[fl
             q_amt = abs(_safe_float(quote.get("uiAmount"), 0.0))
             q_px = _safe_float(quote.get("nearestPrice"), 0.0)
             usd_val = max(b_amt * b_px, q_amt * q_px)
+        if not math.isfinite(usd_val) or usd_val < 0.0:
+            invalid_count += 1
+            continue
+
+        tx_hash = str(tx.get("txHash") or tx.get("signature") or "").strip()
+        dedup_key = tx_hash if tx_hash else f"{ts}:{owner}:{side}:{round(usd_val, 6)}"
+        if dedup_key in seen_keys:
+            duplicate_count += 1
+            continue
+        seen_keys.add(dedup_key)
+
+        if earliest_tx_ts == 0 or ts < earliest_tx_ts:
+            earliest_tx_ts = ts
+        if ts > latest_tx_ts:
+            latest_tx_ts = ts
 
         if side == "buy":
             buys_count += 1
             buy_vol_usd += usd_val
             if owner:
                 buyers.add(owner)
-            if usd_val > 0:
-                buy_sizes.append(usd_val)
         else:
             sells_count += 1
             sell_vol_usd += usd_val
             if owner:
                 sellers.add(owner)
-            if usd_val > 0:
-                sell_sizes.append(usd_val)
             if usd_val >= 500.0:
                 large_sell_count += 1
                 large_sell_usd += usd_val
 
+        if usd_val > 0.0:
+            chronological_sizes.append((ts, idx, usd_val))
+
     total_vol = buy_vol_usd + sell_vol_usd
     total_cnt = buys_count + sells_count
-    all_sizes = buy_sizes + sell_sizes
-    half = len(all_sizes) // 2
-    avg_recent = sum(all_sizes[:half]) / half if half > 0 else (sum(all_sizes) / len(all_sizes) if all_sizes else 0.0)
-    avg_older = sum(all_sizes[half:]) / max(1, len(all_sizes) - half) if half > 0 else avg_recent
-    avg_size_chg_pct = round(((avg_recent - avg_older) / avg_older) * 100.0, 2) if avg_older > 0 else None
+
+    # Chronological transaction-size progression (oldest half vs most recent half)
+    avg_size_chg_pct: Optional[float] = None
+    if len(chronological_sizes) >= 4:
+        chronological_sizes.sort(key=lambda x: (x[0], x[1]))
+        ordered_vals = [x[2] for x in chronological_sizes]
+        half = len(ordered_vals) // 2
+        avg_older = sum(ordered_vals[:half]) / half
+        avg_recent = sum(ordered_vals[half:]) / max(1, len(ordered_vals) - half)
+        if avg_older > 0:
+            avg_size_chg_pct = round(((avg_recent - avg_older) / avg_older) * 100.0, 2)
+
+    obs_window_sec = max(0, latest_tx_ts - earliest_tx_ts) if (earliest_tx_ts > 0 and latest_tx_ts >= earliest_tx_ts) else None
+    latest_age_sec = round(max(0.0, now - float(latest_tx_ts)), 1) if latest_tx_ts > 0 else None
 
     return {
         "source": "birdeye_txs_pair",
+        "mint": mint,
+        "pair_address": pair_address,
         "tx_count": total_cnt,
+        "total_swaps": total_cnt,
+        "requested_limit": requested_limit,
+        "is_bounded_sample": True,
+        "duplicate_count": duplicate_count,
+        "invalid_count": invalid_count,
         "buys_count": buys_count,
         "sells_count": sells_count,
         "buy_volume_usd": round(buy_vol_usd, 2),
@@ -185,8 +265,15 @@ def summarize_birdeye_trades(items: list[dict[str, Any]], *, now_ts: Optional[fl
         "avg_tx_size_change_pct": avg_size_chg_pct,
         "large_sell_count": large_sell_count,
         "large_sell_usd": round(large_sell_usd, 2),
+        "earliest_tx_at": datetime.fromtimestamp(earliest_tx_ts, tz=timezone.utc).isoformat() if earliest_tx_ts > 0 else None,
         "latest_tx_at": datetime.fromtimestamp(latest_tx_ts, tz=timezone.utc).isoformat() if latest_tx_ts > 0 else None,
+        "latest_tx_age_seconds": latest_age_sec,
+        "observation_window_seconds": obs_window_sec,
         "fetched_at": now,
+        "wallet_participation_note": (
+            "Distinct wallet addresses in a bounded recent swap sample; "
+            "does not imply distinct individuals or absence of wash trading."
+        ),
     }
 
 
@@ -226,6 +313,7 @@ class BirdeyeClient:
         self._cu_window_events: deque[tuple[float, int]] = deque()
         self._cu_by_endpoint: dict[str, int] = {}
         self._cu_hard_stopped: bool = False
+        self._last_budget_block_reason: Optional[str] = None
         self._account_usage_total: Optional[int] = None
         self._account_remaining_total: Optional[int] = None
         self._account_end_time: Optional[int] = None
@@ -316,27 +404,40 @@ class BirdeyeClient:
         pct = max(0.0, min(0.5, float(getattr(self._config, "BIRDEYE_INTERACTIVE_RESERVE_PCT", 0.15))))
         return int(self._daily_cu_cap() * pct)
 
-    def _can_spend_cu(self, endpoint_key: str, *, priority: str = "interactive") -> bool:
+    def _check_budget_reason(self, endpoint_key: str, *, priority: str = "interactive", now: Optional[float] = None) -> tuple[bool, Optional[str]]:
+        """Check CU budget and backoff state, returning (allowed, block_reason)."""
         self._roll_month_if_needed()
+        now_t = time.time() if now is None else now
+        if now_t < self._backoff_until:
+            if self._http_429_count > 0 and self._last_error and "429" in self._last_error:
+                return False, "provider_rate_limiting"
+            return False, "temporary_provider_backoff"
+
         cost = CU_COSTS.get(endpoint_key, 20)
         ceiling = self._cu_ceiling()
-        if ceiling <= 0 or (self._cu_used_month + cost) > ceiling:
-            self._cu_hard_stopped = True
-            return False
         if self._account_remaining_total is not None and self._account_remaining_total < cost:
             self._cu_hard_stopped = True
-            return False
+            return False, "provider_confirmed_credit_exhaustion"
+        if ceiling <= 0 or (self._cu_used_month + cost) > ceiling:
+            self._cu_hard_stopped = True
+            return False, "monthly_hard_stop"
         if priority == "background":
             if (self._cu_used_month + cost) > max(0, ceiling - self._interactive_reserve_monthly_cu()):
-                return False
+                return False, "interactive_reservation"
             if (self._cu_used_day + cost) > max(0, self._daily_cu_cap() - self._interactive_reserve_daily_cu()):
-                return False
+                return False, "interactive_reservation"
         if endpoint_key != "credits":
             if self._cu_used_day + cost > self._daily_cu_cap():
-                return False
-            if self._prune_cu_window(time.time()) + cost > self._minute_cu_cap():
-                return False
-        return True
+                return False, "daily_budget_limit"
+            if self._prune_cu_window(now_t) + cost > self._minute_cu_cap():
+                return False, "rolling_minute_limit"
+        return True, None
+
+    def _can_spend_cu(self, endpoint_key: str, *, priority: str = "interactive") -> bool:
+        allowed, reason = self._check_budget_reason(endpoint_key, priority=priority)
+        if not allowed and reason:
+            self._last_budget_block_reason = reason
+        return allowed
 
     def _load_persisted_budget(self) -> None:
         """Hydrate persisted monthly/daily CU usage across restarts."""
@@ -479,7 +580,10 @@ class BirdeyeClient:
             priority=priority,
         )
         if not acquired:
-            if self._cu_hard_stopped or not self._can_spend_cu(endpoint_key, priority=priority):
+            _, reason = self._check_budget_reason(endpoint_key, priority=priority)
+            if reason:
+                self._last_budget_block_reason = reason
+            if reason in ("monthly_hard_stop", "daily_budget_limit", "rolling_minute_limit", "interactive_reservation", "provider_confirmed_credit_exhaustion"):
                 return 0, None, "cu_budget_exhausted"
             return 0, None, "rate_limit_or_backoff"
 
@@ -526,6 +630,7 @@ class BirdeyeClient:
                 endpoint_key="new_listing",
                 label="new_listing",
                 wait_for_budget=False,
+                priority="background",
             )
             if status != 200 or not isinstance(data, dict):
                 return []
@@ -730,8 +835,10 @@ class BirdeyeClient:
         client: httpx.AsyncClient,
         pair_address: str,
         *,
+        mint: str = "",
         limit: int = 50,
         wait_for_budget: bool = False,
+        priority: str = "interactive",
     ) -> Optional[dict[str, Any]]:
         if not pair_address or not self.is_configured:
             return None
@@ -741,6 +848,7 @@ class BirdeyeClient:
 
         async def _run() -> Optional[dict[str, Any]]:
             prune_timestamped_cache(self._txs_cache, max_entries=MAX_CACHE_ENTRIES, ttl_seconds=600.0)
+            req_limit = min(50, max(10, limit))
             status, data, _ = await self._get_json(
                 client,
                 "/defi/txs/pair",
@@ -748,19 +856,25 @@ class BirdeyeClient:
                     "address": pair_address,
                     "tx_type": "swap",
                     "sort_type": "desc",
-                    "limit": min(50, max(10, limit)),
+                    "limit": req_limit,
                     "ui_amount_mode": "scaled",
                 },
                 endpoint_key="txs_pair",
                 label=f"txs_pair:{pair_address[:8]}",
                 wait_for_budget=wait_for_budget,
+                priority=priority,
             )
             if status != 200 or not isinstance(data, dict):
                 return None
             items = (data.get("data") or {}).get("items") or []
             if not isinstance(items, list):
                 return None
-            summary = summarize_birdeye_trades(items)
+            summary = summarize_birdeye_trades(
+                items,
+                mint=mint,
+                pair_address=pair_address,
+                requested_limit=req_limit,
+            )
             self._txs_cache[pair_address] = summary
             return summary
 
@@ -783,6 +897,7 @@ class BirdeyeClient:
         *,
         limit: int = 10,
         wait_for_budget: bool = False,
+        priority: str = "interactive",
     ) -> Optional[dict[str, Any]]:
         if not mint or not self.is_configured:
             return None
@@ -799,6 +914,7 @@ class BirdeyeClient:
                 endpoint_key="token_holder",
                 label=f"holder:{mint[:8]}",
                 wait_for_budget=wait_for_budget,
+                priority=priority,
             )
             if status != 200 or not isinstance(data, dict):
                 return None
@@ -817,9 +933,11 @@ class BirdeyeClient:
             top10_pct = round(_safe_float(top10_direct, 0.0), 2) if top10_direct is not None else (round(sum(pcts), 2) if pcts else None)
             summary = {
                 "source": "birdeye_token_holder",
+                "mint": mint,
                 "top10_holder_pct": top10_pct,
                 "top1_holder_pct": round(pcts[0], 2) if pcts else None,
                 "holder_sample_count": int(data_obj.get("holder") or len(items)),
+                "top_holders_classified": False,
                 "fetched_at": time.time(),
             }
             self._holder_cache[mint] = summary
@@ -827,7 +945,13 @@ class BirdeyeClient:
 
         return await self._dedup_call(f"holder:{mint}", _run)
 
-    async def fetch_token_overview(self, client: httpx.AsyncClient, mint: str) -> Optional[dict[str, Any]]:
+    async def fetch_token_overview(
+        self,
+        client: httpx.AsyncClient,
+        mint: str,
+        *,
+        priority: str = "interactive",
+    ) -> Optional[dict[str, Any]]:
         if not mint or not self.is_configured:
             return None
         now = time.time()
@@ -845,6 +969,7 @@ class BirdeyeClient:
                 endpoint_key="token_overview",
                 label=f"overview:{mint[:8]}",
                 wait_for_budget=False,
+                priority=priority,
             )
             if status != 200 or not isinstance(data, dict):
                 return None
@@ -922,13 +1047,57 @@ class BirdeyeClient:
             ohlcv_res = await self.fetch_ohlcv_v3(
                 client, pair, is_pair=True, interval="1m", limit=60, priority="background"
             )
-            trades = await self.fetch_pair_trades(client, pair, limit=50)
-            holders = await self.fetch_token_holders(client, mint, limit=10) if int(item.get("priority", 2)) <= 1 else None
+            trades = await self.fetch_pair_trades(client, pair, mint=mint, limit=50, priority="background")
+            holders = (
+                await self.fetch_token_holders(client, mint, limit=10, priority="background")
+                if int(item.get("priority", 2)) <= 1
+                else None
+            )
             if snapshots is not None:
+                eval_now = time.time()
                 if ohlcv_res.candles:
-                    snapshots.record_ohlcv_summary(mint, pair_address=pair, candles_1m=ohlcv_res.candles, now_ts=ohlcv_res.last_ok_at)
+                    max_age = float(getattr(self._config, "EVIDENCE_OHLCV_MAX_AGE_SECONDS", 120.0))
+                    eligible, prov_reason = evaluate_ohlcv_provenance(
+                        ohlcv_res,
+                        max_cache_age_seconds=max_age,
+                        now_ts=eval_now,
+                    )
+                    closed_candles = normalize_and_filter_candles(
+                        ohlcv_res.candles,
+                        bar_seconds=60,
+                        decision_ts=eval_now,
+                    )
+                    snapshots.record_ohlcv_summary(
+                        mint,
+                        pair_address=pair,
+                        candles_1m=closed_candles if eligible else [],
+                        fetched_at=ohlcv_res.last_ok_at,
+                        expected_candles=ohlcv_res.requested_limit or 60,
+                        source=ohlcv_res.source,
+                        provenance_ok=eligible,
+                        unavailable_reason=None if eligible else (ohlcv_res.error or prov_reason),
+                        now_ts=eval_now,
+                    )
+                elif hasattr(snapshots, "record_enrichment_status"):
+                    snapshots.record_enrichment_status(
+                        mint,
+                        pair_address=pair,
+                        category="ohlcv_1m",
+                        provider="birdeye",
+                        reason=ohlcv_res.error or "provider_unavailable",
+                        now_ts=eval_now,
+                    )
                 if trades is not None:
                     snapshots.record_birdeye_trades(mint, pair_address=pair, trade_summary=trades)
+                elif hasattr(snapshots, "record_enrichment_status"):
+                    snapshots.record_enrichment_status(
+                        mint,
+                        pair_address=pair,
+                        category="pair_trades",
+                        provider="birdeye",
+                        reason=self._last_budget_block_reason or "txs_unavailable",
+                        now_ts=eval_now,
+                    )
                 if holders is not None:
                     snapshots.record_birdeye_holders(mint, holder_summary=holders)
 
@@ -1003,6 +1172,24 @@ class BirdeyeClient:
             "cu_budget_pct": round((used_eff / budget) * 100.0, 3),
             "cu_hard_stopped": self._cu_hard_stopped,
             "budget_hard_stopped": self._cu_hard_stopped,
+            "last_budget_block_reason": self._last_budget_block_reason,
+            "budget_diagnostics": {
+                "monthly_hard_stop": self._cu_used_month >= self._cu_ceiling(),
+                "daily_budget_limit": self._cu_used_day >= self._daily_cu_cap(),
+                "rolling_minute_limit": self._prune_cu_window(now) >= self._minute_cu_cap(),
+                "interactive_reservation_active": (
+                    self._last_budget_block_reason == "interactive_reservation"
+                    or self._cu_used_month >= max(0, self._cu_ceiling() - self._interactive_reserve_monthly_cu())
+                    or self._cu_used_day >= max(0, self._daily_cu_cap() - self._interactive_reserve_daily_cu())
+                ),
+                "provider_confirmed_credit_exhaustion": (
+                    self._account_remaining_total is not None and self._account_remaining_total <= 0
+                ),
+                "provider_rate_limiting": (
+                    rem > 0.0 and self._http_429_count > 0 and bool(self._last_error and "429" in self._last_error)
+                ),
+                "temporary_provider_backoff": rem > 0.0,
+            },
             "cu_by_endpoint": dict(self._cu_by_endpoint),
             "cu_costs": dict(CU_COSTS),
             "interactive_reserve_monthly_cu": self._interactive_reserve_monthly_cu(),

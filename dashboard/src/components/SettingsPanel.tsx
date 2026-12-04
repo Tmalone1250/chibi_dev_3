@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Lock, Unlock } from "lucide-react";
 import type {
+  OutcomeAnalyticsResponse,
   ProvidersHealthResponse,
   ProviderRuntimeState,
   RecommendationOutcomeItem,
@@ -70,6 +71,18 @@ export function SettingsPanel({
   const [slippage, setSlippage] = useState(String(defaultSlippageBps));
   const [impact, setImpact] = useState(String(defaultMaxImpactPct));
   const [savedNotice, setSavedNotice] = useState(false);
+  const [analytics, setAnalytics] = useState<OutcomeAnalyticsResponse | null>(null);
+  const [cohortFilter, setCohortFilter] = useState<string>("");
+
+  useEffect(() => {
+    const qs = cohortFilter ? `?methodology_version=${encodeURIComponent(cohortFilter)}` : "";
+    fetch(`/api/outcomes/analytics${qs}`, { cache: "no-store" })
+      .then((r) => (r.ok ? (r.json() as Promise<OutcomeAnalyticsResponse>) : null))
+      .then((d) => {
+        if (d) setAnalytics(d);
+      })
+      .catch(() => {});
+  }, [cohortFilter, outcomes.length]);
 
   const savePrefs = (e: React.FormEvent) => {
     e.preventDefault();
@@ -332,6 +345,109 @@ export function SettingsPanel({
             )}
           </tbody>
         </table>
+      </section>
+
+      {/* 6. Signal-Quality Outcome Analytics */}
+      <section className="rounded-2xl border border-slate-800/80 bg-[#0c1220] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100">
+              Signal-Quality Analytics ({analytics?.total_outcomes ?? 0} outcomes)
+            </h2>
+            <p className="text-[11px] text-slate-500">
+              Descriptive forward market observations by score band, state, evidence quality, and risk. Not predictive or executable profit.
+            </p>
+          </div>
+          {analytics && Object.keys(analytics.methodology_cohorts).length > 0 && (
+            <select
+              value={cohortFilter}
+              onChange={(e) => setCohortFilter(e.target.value)}
+              className="rounded-lg border border-slate-800 bg-[#0a0f1c] px-2.5 py-1 text-xs text-slate-200"
+            >
+              <option value="">All cohorts</option>
+              {Object.entries(analytics.methodology_cohorts).map(([mv, cnt]) => (
+                <option key={mv} value={mv}>
+                  {mv} ({cnt})
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+        {analytics && (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs tabular-nums">
+                <thead className="border-b border-slate-800/80 text-[11px] text-slate-500">
+                  <tr>
+                    <th className="px-3 py-1.5">Score Band</th>
+                    <th className="px-3 py-1.5">n</th>
+                    <th className="px-3 py-1.5">+5m Cov</th>
+                    <th className="px-3 py-1.5">+5m Med</th>
+                    <th className="px-3 py-1.5">+5m Pos%</th>
+                    <th className="px-3 py-1.5">Med MFE</th>
+                    <th className="px-3 py-1.5">Med MAE</th>
+                    <th className="px-3 py-1.5">Sev DD%</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {Object.entries(analytics.by_score_band).map(([band, g]) => {
+                    const h5 = g.horizons["5m"];
+                    return (
+                      <tr key={band}>
+                        <td className="px-3 py-1.5 font-medium text-slate-200">{band}</td>
+                        <td className="px-3 py-1.5 text-slate-400">{g.sample_count}</td>
+                        <td className="px-3 py-1.5 text-slate-400">{h5 ? `${h5.coverage_pct}%` : "—"}</td>
+                        <td className="px-3 py-1.5">{h5?.median_return_pct != null ? fmtPct(h5.median_return_pct) : "—"}</td>
+                        <td className="px-3 py-1.5 text-slate-300">{h5?.positive_return_freq_pct != null ? `${h5.positive_return_freq_pct}%` : "—"}</td>
+                        <td className="px-3 py-1.5">{g.median_mfe_pct != null ? fmtPct(g.median_mfe_pct) : "—"}</td>
+                        <td className="px-3 py-1.5">{g.median_mae_pct != null ? fmtPct(g.median_mae_pct) : "—"}</td>
+                        <td className="px-3 py-1.5 text-slate-300">{g.severe_drawdown_freq_pct != null ? `${g.severe_drawdown_freq_pct}%` : "—"}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px]">
+              <div className="rounded-xl border border-slate-800/70 bg-[#0a0f1c] p-2.5 space-y-1">
+                <div className="font-semibold text-slate-300">By Market State</div>
+                {Object.entries(analytics.by_market_state).map(([st, g]) => (
+                  <div key={st} className="flex justify-between text-slate-400 tabular-nums">
+                    <span className="truncate">{st}</span>
+                    <span>n={g.sample_count} · 5m {g.horizons["5m"]?.median_return_pct != null ? fmtPct(g.horizons["5m"].median_return_pct) : "—"}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="rounded-xl border border-slate-800/70 bg-[#0a0f1c] p-2.5 space-y-1">
+                <div className="font-semibold text-slate-300">By Evidence Quality</div>
+                {Object.entries(analytics.by_evidence_quality).map(([eq, g]) => (
+                  <div key={eq} className="flex justify-between text-slate-400 tabular-nums">
+                    <span>{eq}</span>
+                    <span>n={g.sample_count} · 5m {g.horizons["5m"]?.median_return_pct != null ? fmtPct(g.horizons["5m"].median_return_pct) : "—"}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="rounded-xl border border-slate-800/70 bg-[#0a0f1c] p-2.5 space-y-1">
+                <div className="font-semibold text-slate-300">By Risk & Crossings</div>
+                {Object.entries(analytics.by_risk_category).map(([rk, g]) => (
+                  <div key={rk} className="flex justify-between text-slate-400 tabular-nums">
+                    <span className="truncate">{rk}</span>
+                    <span>n={g.sample_count} · 5m {g.horizons["5m"]?.median_return_pct != null ? fmtPct(g.horizons["5m"].median_return_pct) : "—"}</span>
+                  </div>
+                ))}
+                <div className="flex justify-between text-sky-300 tabular-nums pt-1 border-t border-slate-800/60">
+                  <span>Upward ≥65 crossings</span>
+                  <span>n={analytics.upward_threshold_crossings.sample_count}</span>
+                </div>
+              </div>
+            </div>
+            <ul className="list-disc pl-4 text-[11px] text-slate-500 space-y-0.5">
+              {analytics.sampling_limitations.map((note, idx) => (
+                <li key={idx}>{note}</li>
+              ))}
+            </ul>
+          </>
+        )}
       </section>
     </div>
   );

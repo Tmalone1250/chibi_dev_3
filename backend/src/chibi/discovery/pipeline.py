@@ -33,10 +33,14 @@ from chibi.clients.helius import HeliusClient, parse_helius_swap_event
 from chibi.clients.jupiter import IGNORED_MAJOR_MINTS, JupiterClient
 from chibi.config import TerminalConfig
 from chibi.discovery.market_snapshots import MarketSnapshotStore
-from chibi.discovery.outcomes import RecommendationOutcomeTracker
+from chibi.discovery.outcomes import (
+    RecommendationOutcomeTracker,
+    select_representative_outcome_candidates,
+)
 from chibi.discovery.provider_health import ProviderHealthTracker
 from chibi.discovery.ranking import rank_candidate
 from chibi.discovery.safety import SafetyIntelligence
+from chibi.discovery.trajectory import RankTrajectoryTracker
 from chibi.domain.models import (
     CandidateToken,
     DiscoveryStatusResponse,
@@ -96,6 +100,9 @@ class DiscoveryPipeline:
         self._safety = safety or SafetyIntelligence(config, jupiter, health_tracker)
         self._snapshots = snapshots or MarketSnapshotStore()
         self._outcomes = outcomes or RecommendationOutcomeTracker(db, health_tracker)
+        self._trajectory = RankTrajectoryTracker(threshold=config.SIGNAL_RANK_THRESHOLD)
+        self._prev_prelim_rank: dict[str, float] = {}
+        self._cycles_since_enriched: dict[str, int] = {}
 
         self._cycle_lock = asyncio.Lock()
         self._cycle_count: int = 0
@@ -316,16 +323,94 @@ class DiscoveryPipeline:
                     candidates.append(cand)
                     self._seen_mints.add(mint)
 
-                # 3. Enqueue bounded background OHLCV / Birdeye enrichment for top active candidates
-                top_for_enrich = sorted(
-                    candidates,
-                    key=lambda c: (c.volume_5m_usd * 4.0) + c.volume_1h_usd,
-                    reverse=True,
-                )[:12]
-                for c in top_for_enrich:
+                # 3. Bounded two-stage enrichment prioritization
+                # Stage A: inexpensive preliminary intelligence using existing observations
+                watchlist_set = set(watchlist_mints)
+                open_pos_set = set(open_position_mints)
+                stage_a: list[tuple[float, int, CandidateToken]] = []
+                for c in candidates:
+                    ms_pre = self._snapshots.summarize(
+                        c.mint,
+                        pair_address=c.pair_address,
+                        dex_id=c.dex_id,
+                        fallback_vol_5m_usd=c.volume_5m_usd,
+                        fallback_vol_1h_usd=c.volume_1h_usd,
+                        fallback_price_change_5m_pct=c.price_change_5m_pct,
+                        snapshot_max_age_seconds=self._config.EVIDENCE_SNAPSHOT_MAX_AGE_SECONDS,
+                        ohlcv_max_age_seconds=self._config.EVIDENCE_OHLCV_MAX_AGE_SECONDS,
+                        txs_max_age_seconds=self._config.EVIDENCE_TXS_MAX_AGE_SECONDS,
+                        holders_max_age_seconds=self._config.EVIDENCE_HOLDERS_MAX_AGE_SECONDS,
+                        now_ts=now_ts,
+                    )
+                    pre_ranked = rank_candidate(
+                        c,
+                        market_state_summary=ms_pre,
+                        safety=self._safety.get_cached(
+                            c.mint,
+                            jup_is_sus=c.jup_is_sus,
+                            pair_address=c.pair_address or None,
+                        ),
+                        in_watchlist=(c.mint in watchlist_set),
+                        stale_threshold_seconds=self._config.DISCOVERY_STALE_SECONDS,
+                        now_ts=now_ts,
+                    )
+                    prev_r = self._prev_prelim_rank.get(c.mint)
+                    rank_delta = (pre_ranked.rank_score - prev_r) if prev_r is not None else 0.0
+                    self._prev_prelim_rank[c.mint] = pre_ranked.rank_score
+
+                    is_open_pos = c.mint in open_pos_set
+                    is_wl = c.mint in watchlist_set
+                    has_fresh_be = (
+                        is_valid_pool_address(c.pair_address, c.mint)
+                        and self._snapshots.has_fresh_enrichment(
+                            c.mint,
+                            c.pair_address,
+                            ohlcv_max_age_seconds=self._config.EVIDENCE_OHLCV_MAX_AGE_SECONDS,
+                            txs_max_age_seconds=self._config.EVIDENCE_TXS_MAX_AGE_SECONDS,
+                            now_ts=now_ts,
+                        )
+                    )
+                    cycles_waiting = self._cycles_since_enriched.get(c.mint, 0) + 1
+                    self._cycles_since_enriched[c.mint] = cycles_waiting
+
+                    # Stage B priority score (higher = more valuable to enrich now)
+                    p_score = pre_ranked.rank_score
+                    if is_open_pos:
+                        p_score += 50.0
+                    if is_wl:
+                        p_score += 35.0
+                    if c.is_new_discovery:
+                        p_score += 12.0
+                    if rank_delta >= 3.0:
+                        p_score += min(15.0, rank_delta * 1.5)
+                    if pre_ranked.market_state in ("EARLY_EXPANSION", "CONTINUATION", "EMERGING"):
+                        p_score += 8.0
+                    if pre_ranked.evidence.get("vol_accel_x", 0.0) >= 1.5:
+                        p_score += 8.0
+                    if pre_ranked.safety is None:
+                        p_score += 6.0
+                    # Starvation prevention for unenriched candidates
+                    p_score += min(18.0, cycles_waiting * 2.0)
+                    # Avoid repeatedly enriching established tokens whose enrichment is still fresh
+                    if has_fresh_be and not is_open_pos:
+                        p_score -= 45.0
+
+                    queue_prio = 0 if is_open_pos else (1 if (is_wl or pre_ranked.rank_score >= 55.0) else 2)
+                    stage_a.append((p_score, queue_prio, c))
+
+                stage_a.sort(key=lambda x: x[0], reverse=True)
+                top_for_enrich = [item[2] for item in stage_a[:12]]
+                for _p_score, q_prio, c in stage_a[:12]:
                     if is_valid_pool_address(c.pair_address, c.mint):
-                        if self._birdeye.is_configured:
-                            self._birdeye.enqueue_enrichment(c.mint, c.pair_address)
+                        self._cycles_since_enriched[c.mint] = 0
+                        if self._birdeye.is_configured and not self._snapshots.has_fresh_enrichment(
+                            c.mint,
+                            c.pair_address,
+                            ohlcv_max_age_seconds=self._config.EVIDENCE_OHLCV_MAX_AGE_SECONDS,
+                            txs_max_age_seconds=self._config.EVIDENCE_TXS_MAX_AGE_SECONDS,
+                            now_ts=now_ts,
+                        ):
+                            self._birdeye.enqueue_enrichment(c.mint, c.pair_address, priority=q_prio, now_ts=now_ts)
 
                 # Process bounded ticks of enrichment queues without blocking
                 if self._birdeye.is_configured:
@@ -343,7 +428,11 @@ class DiscoveryPipeline:
 
                 safety_by_mint: dict[str, SafetyReport] = {}
                 for c in candidates:
-                    cached_safety = self._safety.get_cached(c.mint)
+                    cached_safety = self._safety.get_cached(
+                        c.mint,
+                        jup_is_sus=c.jup_is_sus,
+                        pair_address=c.pair_address or None,
+                    )
                     if cached_safety is not None:
                         safety_by_mint[c.mint] = cached_safety
 
@@ -352,6 +441,8 @@ class DiscoveryPipeline:
                         safety_by_mint[c.mint] = await self._safety.evaluate(
                             http_client,
                             c.mint,
+                            pair_address=c.pair_address,
+                            dex_id=c.dex_id,
                             jup_is_sus=c.jup_is_sus,
                             prefetched_shield=prefetched_shield,
                         )
@@ -364,9 +455,14 @@ class DiscoveryPipeline:
                         ms_summary = self._snapshots.summarize(
                             c.mint,
                             pair_address=c.pair_address,
+                            dex_id=c.dex_id,
                             fallback_vol_5m_usd=c.volume_5m_usd,
                             fallback_vol_1h_usd=c.volume_1h_usd,
                             fallback_price_change_5m_pct=c.price_change_5m_pct,
+                            snapshot_max_age_seconds=self._config.EVIDENCE_SNAPSHOT_MAX_AGE_SECONDS,
+                            ohlcv_max_age_seconds=self._config.EVIDENCE_OHLCV_MAX_AGE_SECONDS,
+                            txs_max_age_seconds=self._config.EVIDENCE_TXS_MAX_AGE_SECONDS,
+                            holders_max_age_seconds=self._config.EVIDENCE_HOLDERS_MAX_AGE_SECONDS,
                             now_ts=now_ts,
                         )
                         ranked = rank_candidate(
@@ -377,6 +473,11 @@ class DiscoveryPipeline:
                             stale_threshold_seconds=self._config.DISCOVERY_STALE_SECONDS,
                             now_ts=now_ts,
                         )
+                        ranked.rank_trajectory = self._trajectory.record_and_summarize(
+                            ranked,
+                            threshold=self._config.SIGNAL_RANK_THRESHOLD,
+                            now_ts=now_ts,
+                        )
                         ranked_items.append(ranked)
                         obs_payloads.append(ranked.model_dump())
 
@@ -384,11 +485,14 @@ class DiscoveryPipeline:
 
                     rec_payloads: list[dict[str, Any]] = []
                     outcome_payloads: list[dict[str, Any]] = []
-                    for item in ranked_items[:MAX_RECOMMENDATIONS_PERSISTED_PER_CYCLE]:
-                        if item.price_usd <= 0 or item.rank_score < 20.0:
-                            continue
+                    rep_selected = select_representative_outcome_candidates(
+                        ranked_items,
+                        max_per_cycle=MAX_RECOMMENDATIONS_PERSISTED_PER_CYCLE,
+                    )
+                    for item, enroll_reason in rep_selected:
                         rec_id = f"rec-{uuid.uuid4().hex[:12]}"
                         published_iso = _utc_now_iso()
+                        traj = item.rank_trajectory
                         outcome_id, enroll_status, outcome_rec = self._outcomes.prepare_recommendation(
                             recommendation_id=rec_id,
                             mint=item.mint,
@@ -396,6 +500,13 @@ class DiscoveryPipeline:
                             pair_address=item.pair_address,
                             rank_score=item.rank_score,
                             market_state=item.market_state,
+                            methodology_version=item.methodology_version,
+                            enrollment_reason=enroll_reason,
+                            evidence_quality_score=item.evidence_quality.score,
+                            evidence_quality_band=item.evidence_quality.band,
+                            safety_status=item.safety_status,
+                            baseline_price_source="dexscreener_pinned_pair",
+                            threshold_crossing=traj.threshold_crossing if traj else None,
                             baseline_price_usd=item.price_usd,
                             baseline_mc_usd=item.market_cap_usd,
                             baseline_liq_usd=item.liquidity_usd,
@@ -587,15 +698,20 @@ class DiscoveryPipeline:
             ms_summary = self._snapshots.summarize(
                 cand.mint,
                 pair_address=cand.pair_address,
+                dex_id=cand.dex_id,
                 fallback_vol_5m_usd=cand.volume_5m_usd,
                 fallback_vol_1h_usd=cand.volume_1h_usd,
                 fallback_price_change_5m_pct=cand.price_change_5m_pct,
+                snapshot_max_age_seconds=self._config.EVIDENCE_SNAPSHOT_MAX_AGE_SECONDS,
+                ohlcv_max_age_seconds=self._config.EVIDENCE_OHLCV_MAX_AGE_SECONDS,
+                txs_max_age_seconds=self._config.EVIDENCE_TXS_MAX_AGE_SECONDS,
+                holders_max_age_seconds=self._config.EVIDENCE_HOLDERS_MAX_AGE_SECONDS,
                 now_ts=now_ts,
             )
             ranked = rank_candidate(
                 cand,
                 market_state_summary=ms_summary,
-                safety=self._safety.get_cached(mint),
+                safety=self._safety.get_cached(mint, pair_address=cand.pair_address or None),
                 in_watchlist=(mint in wl),
                 stale_threshold_seconds=self._config.DISCOVERY_STALE_SECONDS,
                 now_ts=now_ts,
@@ -687,13 +803,24 @@ class DiscoveryPipeline:
                     sells_5m=cand.sells_5m,
                     ts=now_ts,
                 )
-            safety_report = await self._safety.evaluate(http_client, cleaned)
+            safety_report = await self._safety.evaluate(
+                http_client,
+                cleaned,
+                pair_address=cand.pair_address,
+                dex_id=cand.dex_id,
+                jup_is_sus=cand.jup_is_sus,
+            )
             ms_summary = self._snapshots.summarize(
                 cand.mint,
                 pair_address=cand.pair_address,
+                dex_id=cand.dex_id,
                 fallback_vol_5m_usd=cand.volume_5m_usd,
                 fallback_vol_1h_usd=cand.volume_1h_usd,
                 fallback_price_change_5m_pct=cand.price_change_5m_pct,
+                snapshot_max_age_seconds=self._config.EVIDENCE_SNAPSHOT_MAX_AGE_SECONDS,
+                ohlcv_max_age_seconds=self._config.EVIDENCE_OHLCV_MAX_AGE_SECONDS,
+                txs_max_age_seconds=self._config.EVIDENCE_TXS_MAX_AGE_SECONDS,
+                holders_max_age_seconds=self._config.EVIDENCE_HOLDERS_MAX_AGE_SECONDS,
                 now_ts=now_ts,
             )
             token_item = rank_candidate(
@@ -702,6 +829,11 @@ class DiscoveryPipeline:
                 safety=safety_report,
                 in_watchlist=(cleaned in wl),
                 stale_threshold_seconds=self._config.DISCOVERY_STALE_SECONDS,
+                now_ts=now_ts,
+            )
+            token_item.rank_trajectory = self._trajectory.record_and_summarize(
+                token_item,
+                threshold=self._config.SIGNAL_RANK_THRESHOLD,
                 now_ts=now_ts,
             )
             await asyncio.to_thread(self._db.upsert_token_observation, token_item.model_dump())
@@ -730,6 +862,10 @@ class DiscoveryPipeline:
                     if (ev := parse_helius_swap_event(tx, tracked_wallets=set(), strict_roster=False)) is not None
                 ]
                 helius_summary = {
+                    "provider": "helius",
+                    "pool_address": token_item.pair_address,
+                    "fetched_at": _utc_now_iso(),
+                    "freshness_status": "FRESH",
                     "window_seconds": 900,
                     "pages_scanned": pages,
                     "raw_tx_count": len(txs),
