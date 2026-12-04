@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { CandlestickChart } from "@/components/CandlestickChart";
 import { PaperTradePanel } from "@/components/PaperTradePanel";
+import { PositionRiskGauge } from "@/components/PositionRiskGauge";
 import { ProtectionManager } from "@/components/ProtectionManager";
 import type { RankedTokenItem, TokenDetailResponse } from "@/lib/discovery-types";
 import type { PaperPositionRecord, ProtectionPresetRecord } from "@/lib/trading-types";
@@ -107,6 +108,36 @@ export function TokenDetailPanel({
       controller.abort();
     };
   }, [mint]);
+
+  // Live 5s price & flow refresh while viewing an active position so the Risk Gauge moves in real time
+  const hasOpenPosition = openPosition != null && openPosition.status === "OPEN";
+  useEffect(() => {
+    if (!hasOpenPosition) return;
+    let activeController: AbortController | null = null;
+    const poll = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      fetch(`/api/tokens/${encodeURIComponent(mint)}`, {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const json = (await res.json()) as TokenDetailResponse;
+          if (!controller.signal.aborted) setDetail(json);
+        })
+        .catch(() => {
+          // Ignore transient/aborted background refreshes
+        });
+    };
+    const timer = setInterval(poll, 5000);
+    return () => {
+      clearInterval(timer);
+      activeController?.abort();
+    };
+  }, [mint, hasOpenPosition]);
 
   const token = detail?.token ?? initialToken;
 
@@ -227,6 +258,11 @@ export function TokenDetailPanel({
               </div>
             </div>
           </div>
+
+          {/* Real-Time Position Risk Gauge (only shown when holding an active position for this token) */}
+          {hasOpenPosition && openPosition && (
+            <PositionRiskGauge token={token} position={openPosition} />
+          )}
 
           {/* 1. Prominent Candlestick Chart */}
           <CandlestickChart mint={token.mint} pairAddress={token.pair_address} symbol={token.symbol} />
