@@ -81,24 +81,30 @@ export function TokenDetailPanel({
   const [showProtectionEdit, setShowProtectionEdit] = useState(false);
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
     setShowProtectionEdit(false);
-    fetch(`/api/tokens/${encodeURIComponent(mint)}`, { cache: "no-store" })
+    fetch(`/api/tokens/${encodeURIComponent(mint)}`, {
+      cache: "no-store",
+      signal: controller.signal,
+    })
       .then(async (res) => {
         const json = await res.json();
         if (!res.ok) throw new Error(json?.detail || `HTTP ${res.status}`);
-        if (active) setDetail(json as TokenDetailResponse);
+        if (!controller.signal.aborted) setDetail(json as TokenDetailResponse);
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : "Failed to load token details.");
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        setError(err instanceof Error ? err.message : "Failed to load token details.");
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [mint]);
 

@@ -6,6 +6,7 @@ Tracks forward market price movements only — never represents executable tradi
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -94,19 +95,53 @@ class RecommendationOutcomeTracker:
         baseline_liq_usd: Optional[float] = None,
         recommended_at: Optional[str] = None,
         now_ts: Optional[float] = None,
+        persist: bool = True,
     ) -> tuple[Optional[str], EnrollmentStatus]:
         """Enroll a persisted recommendation snapshot for pool-pinned forward outcome observation."""
+        oid, status, _rec = self.prepare_recommendation(
+            recommendation_id=recommendation_id,
+            mint=mint,
+            symbol=symbol,
+            pair_address=pair_address,
+            rank_score=rank_score,
+            market_state=market_state,
+            baseline_price_usd=baseline_price_usd,
+            baseline_mc_usd=baseline_mc_usd,
+            baseline_liq_usd=baseline_liq_usd,
+            recommended_at=recommended_at,
+            now_ts=now_ts,
+        )
+        if persist and _rec is not None:
+            self._db.upsert_outcome(_rec)
+        return oid, status
+
+    def prepare_recommendation(
+        self,
+        *,
+        recommendation_id: str,
+        mint: str,
+        symbol: str,
+        pair_address: str = "",
+        rank_score: Optional[float] = None,
+        market_state: Optional[str] = None,
+        baseline_price_usd: Optional[float] = None,
+        baseline_mc_usd: Optional[float] = None,
+        baseline_liq_usd: Optional[float] = None,
+        recommended_at: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> tuple[Optional[str], EnrollmentStatus, Optional[dict[str, Any]]]:
+        """Prepare an outcome enrollment record in memory (caller can batch-persist it)."""
         now = time.time() if now_ts is None else now_ts
         last = self._last_recorded_by_mint.get(mint, 0.0)
         if (now - last) < DEDUP_WINDOW_SECONDS:
-            return None, "DEDUPLICATED"
+            return None, "DEDUPLICATED", None
 
         has_base = isinstance(baseline_price_usd, (int, float)) and float(baseline_price_usd) > 0
         if not has_base:
-            return None, "NO_BASELINE_PRICE"
+            return None, "NO_BASELINE_PRICE", None
 
         if len(self._active) >= MAX_ACTIVE_OUTCOMES:
-            return None, "CAPACITY_EXCLUDED"
+            return None, "CAPACITY_EXCLUDED", None
 
         oid = f"out-{uuid.uuid4().hex[:12]}"
         rec_iso = recommended_at or datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
@@ -140,10 +175,9 @@ class RecommendationOutcomeTracker:
             "last_checked_at": rec_iso,
             "_ts": now,
         }
-        self._db.upsert_outcome(rec)
         self._last_recorded_by_mint[mint] = now
         self._active[oid] = rec
-        return oid, "ENROLLED"
+        return oid, "ENROLLED", rec
 
     @staticmethod
     def _finalize_missing(rec: dict[str, Any], now_ts: float) -> None:
@@ -165,6 +199,7 @@ class RecommendationOutcomeTracker:
         updated = 0
         to_remove: list[str] = []
 
+        dirty: list[dict[str, Any]] = []
         for oid, rec in list(self._active.items()):
             elapsed = max(0.0, now - float(rec["_ts"]))
             base_px = rec.get("baseline_price_usd")
@@ -199,8 +234,11 @@ class RecommendationOutcomeTracker:
 
             if changed:
                 rec["last_checked_at"] = now_iso
-                self._db.upsert_outcome(rec)
+                dirty.append(dict(rec))
                 updated += 1
+
+        if dirty:
+            self._db.upsert_outcomes_batch(dirty)
 
         for oid in to_remove:
             self._active.pop(oid, None)
@@ -239,4 +277,4 @@ class RecommendationOutcomeTracker:
                         prices_by_mint[mint] = px
                 except (TypeError, ValueError):
                     pass
-        return self.apply_price_observations(prices_by_mint, now_ts=now_ts)
+        return await asyncio.to_thread(self.apply_price_observations, prices_by_mint, now_ts=now_ts)

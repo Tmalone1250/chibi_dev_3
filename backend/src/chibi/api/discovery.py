@@ -50,40 +50,40 @@ def build_discovery_router(
 
     @router.get("/discovery/recommended", response_model=DiscoveryListResponse)
     def discovery_recommended(limit: int = Query(default=25, ge=1, le=100)) -> DiscoveryListResponse:
-        st = pipeline.get_status()
+        cycle_count, last_cycle_at, tracked = pipeline.get_cycle_meta()
         items = pipeline.get_recommended(limit=limit)
         return DiscoveryListResponse(
             view="recommended",
             generated_at=_utc_now_iso(),
-            cycle_count=st.cycle_count,
-            last_cycle_at=st.last_cycle_at,
-            total_candidates=st.tracked_candidates,
+            cycle_count=cycle_count,
+            last_cycle_at=last_cycle_at,
+            total_candidates=max(tracked, len(items)),
             items=items,
         )
 
     @router.get("/discovery/trending", response_model=DiscoveryListResponse)
     def discovery_trending(limit: int = Query(default=25, ge=1, le=100)) -> DiscoveryListResponse:
-        st = pipeline.get_status()
+        cycle_count, last_cycle_at, tracked = pipeline.get_cycle_meta()
         items = pipeline.get_trending(limit=limit)
         return DiscoveryListResponse(
             view="trending",
             generated_at=_utc_now_iso(),
-            cycle_count=st.cycle_count,
-            last_cycle_at=st.last_cycle_at,
-            total_candidates=st.tracked_candidates,
+            cycle_count=cycle_count,
+            last_cycle_at=last_cycle_at,
+            total_candidates=max(tracked, len(items)),
             items=items,
         )
 
     @router.get("/discovery/new", response_model=DiscoveryListResponse)
     def discovery_new(limit: int = Query(default=25, ge=1, le=100)) -> DiscoveryListResponse:
-        st = pipeline.get_status()
+        cycle_count, last_cycle_at, tracked = pipeline.get_cycle_meta()
         items = pipeline.get_newly_discovered(limit=limit)
         return DiscoveryListResponse(
             view="new",
             generated_at=_utc_now_iso(),
-            cycle_count=st.cycle_count,
-            last_cycle_at=st.last_cycle_at,
-            total_candidates=st.tracked_candidates,
+            cycle_count=cycle_count,
+            last_cycle_at=last_cycle_at,
+            total_candidates=max(tracked, len(items)),
             items=items,
         )
 

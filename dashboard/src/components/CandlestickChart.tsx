@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import type { OhlcvCandle, OhlcvResponse } from "@/lib/discovery-types";
 
@@ -33,34 +33,48 @@ export function CandlestickChart({ mint, pairAddress, symbol }: CandlestickChart
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hovered, setHovered] = useState<OhlcvCandle | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const loadCandles = useCallback(async () => {
+    abortRef.current?.abort();
     if (!pairAddress) {
       setData(null);
+      setLoading(false);
       return;
     }
+    const controller = new AbortController();
+    abortRef.current = controller;
     setLoading(true);
     setError(null);
     try {
       const url = `/api/tokens/${encodeURIComponent(mint)}/ohlcv?timeframe=${timeframe}&pair_address=${encodeURIComponent(pairAddress)}`;
-      const res = await fetch(url, { cache: "no-store" });
+      const res = await fetch(url, { cache: "no-store", signal: controller.signal });
       const json = await res.json();
+      if (controller.signal.aborted) return;
       if (!res.ok) {
         setError(json?.detail || `HTTP ${res.status}`);
         setData(null);
       } else {
         setData(json as OhlcvResponse);
       }
-    } catch {
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        return;
+      }
       setError("Unable to load chart candles.");
       setData(null);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, [mint, pairAddress, timeframe]);
 
   useEffect(() => {
     void loadCandles();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadCandles]);
 
   const candles = data?.candles ?? [];

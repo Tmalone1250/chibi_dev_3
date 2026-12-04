@@ -106,6 +106,16 @@ class DiscoveryPipeline:
         self._last_error: Optional[str] = None
         self._worker_running: bool = False
         self._seen_mints: set[str] = {str(r["mint"]) for r in db.list_token_observations(limit=500)}
+        self._tracked_candidates_count: int = len(self._seen_mints)
+
+        # Single-flight deduplication and short-lived TTL cache for token detail & OHLCV
+        self._detail_inflight: dict[str, asyncio.Task[Optional[TokenDetailResponse]]] = {}
+        self._detail_cache: dict[str, tuple[float, TokenDetailResponse]] = {}
+        self._ohlcv_inflight: dict[str, asyncio.Task[OhlcvResponse]] = {}
+
+    def get_cycle_meta(self) -> tuple[int, Optional[str], int]:
+        """Lightweight metadata for feed responses without redundant 500-row DB scans."""
+        return self._cycle_count, self._last_cycle_at, self._tracked_candidates_count
 
     @property
     def outcomes(self) -> RecommendationOutcomeTracker:
@@ -121,6 +131,10 @@ class DiscoveryPipeline:
 
     def set_worker_running(self, running: bool) -> None:
         self._worker_running = running
+
+    @property
+    def is_worker_running(self) -> bool:
+        return self._worker_running
 
     def get_status(self) -> DiscoveryStatusResponse:
         obs = self._db.list_token_observations(limit=500)
@@ -243,7 +257,7 @@ class DiscoveryPipeline:
                 await asyncio.gather(_fetch_dex(), _fetch_jup(), _fetch_gecko(), _fetch_birdeye())
 
                 # Include watchlist mints so watched tokens stay fresh
-                watchlist_mints = self._db.get_watchlist_mints()
+                watchlist_mints = await asyncio.to_thread(self._db.get_watchlist_mints)
                 for wm in watchlist_mints:
                     if is_valid_pubkey(wm) and wm not in mint_sources:
                         mint_sources[wm] = ["WATCHLIST"]
@@ -353,78 +367,92 @@ class DiscoveryPipeline:
                             prefetched_shield=prefetched_shield,
                         )
 
-                # 5. Rank candidates, persist observations, and persist top recommendation snapshots
-                ranked_items: list[RankedTokenItem] = []
-                for c in candidates:
-                    ms_summary = self._snapshots.summarize(
-                        c.mint,
-                        pair_address=c.pair_address,
-                        fallback_vol_5m_usd=c.volume_5m_usd,
-                        fallback_vol_1h_usd=c.volume_1h_usd,
-                        fallback_price_change_5m_pct=c.price_change_5m_pct,
-                        now_ts=now_ts,
-                    )
-                    ranked = rank_candidate(
-                        c,
-                        market_state_summary=ms_summary,
-                        safety=safety_by_mint.get(c.mint),
-                        in_watchlist=(c.mint in watchlist_mints),
-                        stale_threshold_seconds=self._config.DISCOVERY_STALE_SECONDS,
-                        now_ts=now_ts,
-                    )
-                    ranked_items.append(ranked)
-                    self._db.upsert_token_observation(ranked.model_dump())
+                # 5. Rank candidates and batch-persist observations & top recommendations off the event loop
+                def _rank_and_persist() -> tuple[int, int]:
+                    ranked_items: list[RankedTokenItem] = []
+                    obs_payloads: list[dict[str, Any]] = []
+                    for c in candidates:
+                        ms_summary = self._snapshots.summarize(
+                            c.mint,
+                            pair_address=c.pair_address,
+                            fallback_vol_5m_usd=c.volume_5m_usd,
+                            fallback_vol_1h_usd=c.volume_1h_usd,
+                            fallback_price_change_5m_pct=c.price_change_5m_pct,
+                            now_ts=now_ts,
+                        )
+                        ranked = rank_candidate(
+                            c,
+                            market_state_summary=ms_summary,
+                            safety=safety_by_mint.get(c.mint),
+                            in_watchlist=(c.mint in watchlist_mints),
+                            stale_threshold_seconds=self._config.DISCOVERY_STALE_SECONDS,
+                            now_ts=now_ts,
+                        )
+                        ranked_items.append(ranked)
+                        obs_payloads.append(ranked.model_dump())
 
-                ranked_items.sort(key=lambda r: (r.rank_score, r.volume_5m_usd), reverse=True)
+                    ranked_items.sort(key=lambda r: (r.rank_score, r.volume_5m_usd), reverse=True)
 
-                persisted_recs = 0
-                for item in ranked_items[:MAX_RECOMMENDATIONS_PERSISTED_PER_CYCLE]:
-                    if item.price_usd <= 0 or item.rank_score < 20.0:
-                        continue
-                    rec_id = f"rec-{uuid.uuid4().hex[:12]}"
-                    published_iso = _utc_now_iso()
-                    outcome_id, enroll_status = self._outcomes.record_recommendation(
-                        recommendation_id=rec_id,
-                        mint=item.mint,
-                        symbol=item.symbol,
-                        pair_address=item.pair_address,
-                        rank_score=item.rank_score,
-                        market_state=item.market_state,
-                        baseline_price_usd=item.price_usd,
-                        baseline_mc_usd=item.market_cap_usd,
-                        baseline_liq_usd=item.liquidity_usd,
-                        recommended_at=published_iso,
-                        now_ts=time.time(),
-                    )
-                    self._db.insert_recommendation(
-                        {
-                            "id": rec_id,
-                            "mint": item.mint,
-                            "symbol": item.symbol,
-                            "name": item.name,
-                            "pair_address": item.pair_address,
-                            "discovery_source": item.discovery_source,
-                            "rank_score": item.rank_score,
-                            "market_state": item.market_state,
-                            "price_usd": item.price_usd,
-                            "market_cap_usd": item.market_cap_usd,
-                            "liquidity_usd": item.liquidity_usd,
-                            "volume_1h_usd": item.volume_1h_usd,
-                            "rationale": item.rationale,
-                            "evidence": item.evidence,
-                            "risk_warnings": item.risk_warnings,
-                            "missing_data": item.missing_data,
-                            "safety_status": item.safety_status,
-                            "cycle_at": now_iso,
-                            "published_at": published_iso,
-                            "recommended_at": published_iso,
-                            "outcome_enrollment_status": enroll_status,
-                            "outcome_id": outcome_id,
-                        }
-                    )
-                    persisted_recs += 1
+                    rec_payloads: list[dict[str, Any]] = []
+                    outcome_payloads: list[dict[str, Any]] = []
+                    for item in ranked_items[:MAX_RECOMMENDATIONS_PERSISTED_PER_CYCLE]:
+                        if item.price_usd <= 0 or item.rank_score < 20.0:
+                            continue
+                        rec_id = f"rec-{uuid.uuid4().hex[:12]}"
+                        published_iso = _utc_now_iso()
+                        outcome_id, enroll_status, outcome_rec = self._outcomes.prepare_recommendation(
+                            recommendation_id=rec_id,
+                            mint=item.mint,
+                            symbol=item.symbol,
+                            pair_address=item.pair_address,
+                            rank_score=item.rank_score,
+                            market_state=item.market_state,
+                            baseline_price_usd=item.price_usd,
+                            baseline_mc_usd=item.market_cap_usd,
+                            baseline_liq_usd=item.liquidity_usd,
+                            recommended_at=published_iso,
+                            now_ts=time.time(),
+                        )
+                        if outcome_rec is not None:
+                            outcome_payloads.append(dict(outcome_rec))
+                        rec_payloads.append(
+                            {
+                                "id": rec_id,
+                                "mint": item.mint,
+                                "symbol": item.symbol,
+                                "name": item.name,
+                                "pair_address": item.pair_address,
+                                "discovery_source": item.discovery_source,
+                                "rank_score": item.rank_score,
+                                "market_state": item.market_state,
+                                "price_usd": item.price_usd,
+                                "market_cap_usd": item.market_cap_usd,
+                                "liquidity_usd": item.liquidity_usd,
+                                "volume_1h_usd": item.volume_1h_usd,
+                                "rationale": item.rationale,
+                                "evidence": item.evidence,
+                                "risk_warnings": item.risk_warnings,
+                                "missing_data": item.missing_data,
+                                "safety_status": item.safety_status,
+                                "cycle_at": now_iso,
+                                "published_at": published_iso,
+                                "recommended_at": published_iso,
+                                "outcome_enrollment_status": enroll_status,
+                                "outcome_id": outcome_id,
+                            }
+                        )
 
-                self._db.prune_bounded_tables()
+                    should_prune = (self._cycle_count > 0 and self._cycle_count % 10 == 0)
+                    self._db.persist_discovery_cycle_batch(
+                        observations=obs_payloads,
+                        recommendations=rec_payloads,
+                        outcomes=outcome_payloads,
+                        prune=should_prune,
+                    )
+                    return len(ranked_items), len(rec_payloads)
+
+                enriched_count, persisted_recs = await asyncio.to_thread(_rank_and_persist)
+                self._tracked_candidates_count = max(self._tracked_candidates_count, len(self._seen_mints))
                 self._cycle_count += 1
                 self._last_cycle_at = now_iso
                 self._last_cycle_duration_ms = round((time.monotonic() - started) * 1000.0, 1)
@@ -433,7 +461,7 @@ class DiscoveryPipeline:
                 return {
                     "cycle": self._cycle_count,
                     "discovered_mints": len(all_mints),
-                    "enriched_candidates": len(ranked_items),
+                    "enriched_candidates": enriched_count,
                     "persisted_recommendations": persisted_recs,
                     "source_counts": source_counts,
                     "duration_ms": self._last_cycle_duration_ms,
@@ -531,11 +559,16 @@ class DiscoveryPipeline:
             return []
 
         now_ts = time.time()
-        wl = self._db.get_watchlist_mints()
+        wl, local_rows = await asyncio.to_thread(
+            lambda: (
+                self._db.get_watchlist_mints(),
+                self._db.search_token_observations(cleaned, limit=limit),
+            )
+        )
         results_by_mint: dict[str, RankedTokenItem] = {}
 
         # 1. Local observations first
-        for row in self._db.search_token_observations(cleaned, limit=limit):
+        for row in local_rows:
             item = self._hydrate_item(row, wl, now_ts)
             results_by_mint[item.mint] = item
 
@@ -559,6 +592,7 @@ class DiscoveryPipeline:
             ):
                 best_by_mint[m] = p
 
+        to_persist: list[dict[str, Any]] = []
         for mint, pair in list(best_by_mint.items())[:limit]:
             cand = pair_to_candidate(pair, discovery_source="SEARCH", now_ts=now_ts)
             ms_summary = self._snapshots.summarize(
@@ -578,7 +612,10 @@ class DiscoveryPipeline:
                 now_ts=now_ts,
             )
             results_by_mint[mint] = ranked
-            self._db.upsert_token_observation(ranked.model_dump())
+            to_persist.append(ranked.model_dump())
+
+        if to_persist:
+            await asyncio.to_thread(self._db.upsert_token_observations_batch, to_persist)
 
         out = list(results_by_mint.values())
         out.sort(
@@ -597,14 +634,47 @@ class DiscoveryPipeline:
         http_client: httpx.AsyncClient,
         mint: str,
     ) -> Optional[TokenDetailResponse]:
-        """Return full token details, safety report, outcomes, and optional Helius swap summary."""
+        """Return full token details with single-flight deduplication and 5s response cache."""
         cleaned = mint.strip()
         if not is_valid_pubkey(cleaned):
             return None
 
+        now_mono = time.monotonic()
+        cached = self._detail_cache.get(cleaned)
+        if cached is not None and (now_mono - cached[0]) < 5.0:
+            return cached[1]
+
+        existing_task = self._detail_inflight.get(cleaned)
+        if existing_task is not None and not existing_task.done():
+            return await asyncio.shield(existing_task)
+
+        async def _compute() -> Optional[TokenDetailResponse]:
+            result = await self._fetch_token_detail_uncached(http_client, cleaned)
+            if result is not None:
+                if len(self._detail_cache) >= 64:
+                    oldest_key = min(self._detail_cache, key=lambda k: self._detail_cache[k][0])
+                    self._detail_cache.pop(oldest_key, None)
+                self._detail_cache[cleaned] = (time.monotonic(), result)
+            return result
+
+        task = asyncio.create_task(_compute())
+        self._detail_inflight[cleaned] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._detail_inflight.get(cleaned) is task:
+                self._detail_inflight.pop(cleaned, None)
+
+    async def _fetch_token_detail_uncached(
+        self,
+        http_client: httpx.AsyncClient,
+        cleaned: str,
+    ) -> Optional[TokenDetailResponse]:
+        """Fetch live token details, safety report, outcomes, and optional Helius swap summary."""
         now_ts = time.time()
-        wl = self._db.get_watchlist_mints()
-        existing = self._db.get_token_observation(cleaned)
+        wl, existing = await asyncio.to_thread(
+            lambda: (self._db.get_watchlist_mints(), self._db.get_token_observation(cleaned))
+        )
 
         # Refresh live pair snapshot from DexScreener
         pairs = await fetch_dexscreener_pairs_batched(http_client, self._config, [cleaned])
@@ -632,7 +702,7 @@ class DiscoveryPipeline:
                 stale_threshold_seconds=self._config.DISCOVERY_STALE_SECONDS,
                 now_ts=now_ts,
             )
-            self._db.upsert_token_observation(token_item.model_dump())
+            await asyncio.to_thread(self._db.upsert_token_observation, token_item.model_dump())
         elif existing:
             token_item = self._hydrate_item(existing, wl, now_ts)
         else:
@@ -669,7 +739,7 @@ class DiscoveryPipeline:
                 self._health.record_error("helius", detail=str(exc))
                 helius_summary = {"error": "Helius on-chain swap lookup unavailable"}
 
-        outcome_rows = self._db.list_outcomes(mint=cleaned, limit=10)
+        outcome_rows = await asyncio.to_thread(self._db.list_outcomes, mint=cleaned, limit=10)
         outcomes = [RecommendationOutcomeItem.model_validate(r) for r in outcome_rows]
         return TokenDetailResponse(
             token=token_item,
@@ -686,11 +756,11 @@ class DiscoveryPipeline:
         timeframe: str = "5m",
         pair_address: Optional[str] = None,
     ) -> OhlcvResponse:
-        """Fetch validated OHLCV candles via Birdeye v3 with GeckoTerminal fallback."""
+        """Fetch validated OHLCV candles with single-flight deduplication and non-blocking rate-limit fallback."""
         tf = timeframe if timeframe in ("1m", "5m", "15m") else "5m"
         resolved_pair = (pair_address or "").strip()
         if not resolved_pair:
-            obs = self._db.get_token_observation(mint)
+            obs = await asyncio.to_thread(self._db.get_token_observation, mint)
             if obs:
                 resolved_pair = str(obs.get("pair_address") or "").strip()
 
@@ -706,6 +776,29 @@ class DiscoveryPipeline:
                 candles=[],
             )
 
+        inflight_key = f"{mint}:{resolved_pair}:{tf}"
+        existing_task = self._ohlcv_inflight.get(inflight_key)
+        if existing_task is not None and not existing_task.done():
+            return await asyncio.shield(existing_task)
+
+        task = asyncio.create_task(
+            self._fetch_ohlcv_uncached(http_client, mint=mint, resolved_pair=resolved_pair, tf=tf)
+        )
+        self._ohlcv_inflight[inflight_key] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._ohlcv_inflight.get(inflight_key) is task:
+                self._ohlcv_inflight.pop(inflight_key, None)
+
+    async def _fetch_ohlcv_uncached(
+        self,
+        http_client: httpx.AsyncClient,
+        *,
+        mint: str,
+        resolved_pair: str,
+        tf: str,
+    ) -> OhlcvResponse:
         now_ts = time.time()
         agg = {"1m": 1, "5m": 5, "15m": 15}[tf]
         bar_seconds = agg * 60
@@ -749,8 +842,14 @@ class DiscoveryPipeline:
             if self._birdeye.is_backoff_active():
                 self._health.record_rate_limit("birdeye", detail="Birdeye OHLCV backoff or CU limit")
 
-        # 2. Fallback to GeckoTerminal OHLCV with strict candle validation & provenance
-        gt_res = await self._gecko.fetch_ohlcv(http_client, resolved_pair, aggregate=agg, limit=60)
+        # 2. Fallback to GeckoTerminal OHLCV (wait_for_budget=False so 429/rate-limits never hang requests)
+        gt_res = await self._gecko.fetch_ohlcv(
+            http_client,
+            resolved_pair,
+            aggregate=agg,
+            limit=60,
+            wait_for_budget=False,
+        )
         if gt_res.candles:
             self._health.record_success("geckoterminal")
         elif self._gecko.is_backoff_active():

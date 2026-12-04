@@ -26,6 +26,7 @@ from chibi.clients.geckoterminal import GeckoTerminalClient
 from chibi.clients.helius import HeliusClient
 from chibi.clients.jupiter import JupiterClient
 from chibi.config import TerminalConfig, load_config
+from chibi.logging_utils import configure_safe_logging
 from chibi.discovery.pipeline import DiscoveryPipeline
 from chibi.discovery.provider_health import ProviderHealthTracker
 from chibi.domain.models import (
@@ -54,8 +55,9 @@ def create_app(
     jupiter: Optional[JupiterClient] = None,
     enable_background_workers: Optional[bool] = None,
 ) -> FastAPI:
-    """Construct the Step 2 FastAPI application (read-only discovery & intelligence)."""
+    """Construct the FastAPI application."""
     cfg = config or load_config()
+    configure_safe_logging(cfg)
     owns_db = db is None
     database = db or TerminalDatabase(
         db_path=cfg.TERMINAL_DUCKDB_PATH,
@@ -240,7 +242,7 @@ def create_app(
             auth_enabled=bool(cfg.TERMINAL_API_KEY.strip()),
             trading_authority=False,
             autonomous_workers=0,
-            discovery_worker_active=pipeline.get_status().running,
+            discovery_worker_active=pipeline.is_worker_running,
             rss_mb=get_process_rss_mb(),
             database=db_health,
         )

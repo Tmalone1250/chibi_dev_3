@@ -55,6 +55,7 @@ class TerminalDatabase:
         self._threads = int(threads)
         self._lock = threading.RLock()
         self._closed = False
+        self._schema_version: int = 0
 
         if self._raw_path != ":memory:":
             path = Path(self._raw_path)
@@ -480,6 +481,7 @@ class TerminalDatabase:
                 """,
                 [now_iso],
             )
+            self._schema_version = SCHEMA_VERSION
 
     def get_schema_version(self) -> int:
         with self._lock:
@@ -510,116 +512,129 @@ class TerminalDatabase:
 
     # --- Token Observations ---
 
+    _UPSERT_OBS_SQL = """
+        INSERT INTO token_observations (
+            mint, symbol, name, image_url, pair_address, dex_id, pool_identity_status,
+            price_usd, price_native, market_cap_usd, liquidity_usd,
+            volume_5m_usd, volume_1h_usd, volume_24h_usd,
+            buys_5m, sells_5m, buys_1h, sells_1h,
+            price_change_5m_pct, price_change_1h_pct, price_change_24h_pct,
+            pair_age_seconds, pair_created_at, token_age_seconds, boost_amount,
+            discovery_source, discovery_sources_json, is_new_discovery,
+            market_state, rank_score, score_breakdown_json, rationale_json,
+            evidence_json, risk_warnings_json, missing_data_json,
+            safety_status, safety_json, observed_at, updated_at
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?
+        )
+        ON CONFLICT (mint) DO UPDATE SET
+            symbol = excluded.symbol,
+            name = excluded.name,
+            image_url = COALESCE(excluded.image_url, token_observations.image_url),
+            pair_address = excluded.pair_address,
+            dex_id = excluded.dex_id,
+            pool_identity_status = excluded.pool_identity_status,
+            price_usd = excluded.price_usd,
+            price_native = excluded.price_native,
+            market_cap_usd = excluded.market_cap_usd,
+            liquidity_usd = excluded.liquidity_usd,
+            volume_5m_usd = excluded.volume_5m_usd,
+            volume_1h_usd = excluded.volume_1h_usd,
+            volume_24h_usd = excluded.volume_24h_usd,
+            buys_5m = excluded.buys_5m,
+            sells_5m = excluded.sells_5m,
+            buys_1h = excluded.buys_1h,
+            sells_1h = excluded.sells_1h,
+            price_change_5m_pct = excluded.price_change_5m_pct,
+            price_change_1h_pct = excluded.price_change_1h_pct,
+            price_change_24h_pct = excluded.price_change_24h_pct,
+            pair_age_seconds = COALESCE(excluded.pair_age_seconds, token_observations.pair_age_seconds),
+            pair_created_at = COALESCE(excluded.pair_created_at, token_observations.pair_created_at),
+            token_age_seconds = COALESCE(excluded.token_age_seconds, token_observations.token_age_seconds),
+            boost_amount = excluded.boost_amount,
+            discovery_source = excluded.discovery_source,
+            discovery_sources_json = excluded.discovery_sources_json,
+            is_new_discovery = excluded.is_new_discovery,
+            market_state = excluded.market_state,
+            rank_score = excluded.rank_score,
+            score_breakdown_json = excluded.score_breakdown_json,
+            rationale_json = excluded.rationale_json,
+            evidence_json = excluded.evidence_json,
+            risk_warnings_json = excluded.risk_warnings_json,
+            missing_data_json = excluded.missing_data_json,
+            safety_status = excluded.safety_status,
+            safety_json = COALESCE(excluded.safety_json, token_observations.safety_json),
+            observed_at = excluded.observed_at,
+            updated_at = excluded.updated_at
+    """
+
+    @staticmethod
+    def _obs_params(obs: dict[str, Any], now_iso: str) -> list[Any]:
+        return [
+            obs["mint"],
+            obs.get("symbol", "UNKNOWN"),
+            obs.get("name", ""),
+            obs.get("image_url"),
+            obs.get("pair_address", ""),
+            obs.get("dex_id", ""),
+            obs.get("pool_identity_status", "UNKNOWN"),
+            float(obs.get("price_usd") or 0.0),
+            obs.get("price_native"),
+            float(obs.get("market_cap_usd") or 0.0),
+            float(obs.get("liquidity_usd") or 0.0),
+            float(obs.get("volume_5m_usd") or 0.0),
+            float(obs.get("volume_1h_usd") or 0.0),
+            float(obs.get("volume_24h_usd") or 0.0),
+            int(obs.get("buys_5m") or 0),
+            int(obs.get("sells_5m") or 0),
+            int(obs.get("buys_1h") or 0),
+            int(obs.get("sells_1h") or 0),
+            float(obs.get("price_change_5m_pct") or 0.0),
+            float(obs.get("price_change_1h_pct") or 0.0),
+            float(obs.get("price_change_24h_pct") or 0.0),
+            obs.get("pair_age_seconds"),
+            obs.get("pair_created_at"),
+            obs.get("token_age_seconds"),
+            float(obs.get("boost_amount") or 0.0),
+            obs.get("discovery_source", "DEXSCREENER"),
+            json.dumps(obs.get("discovery_sources") or []),
+            bool(obs.get("is_new_discovery", False)),
+            obs.get("market_state", "INSUFFICIENT_EVIDENCE"),
+            float(obs.get("rank_score") or 0.0),
+            json.dumps(obs.get("score_breakdown") or {}),
+            json.dumps(obs.get("rationale") or []),
+            json.dumps(obs.get("evidence") or {}),
+            json.dumps(obs.get("risk_warnings") or []),
+            json.dumps(obs.get("missing_data") or []),
+            obs.get("safety_status", "UNKNOWN"),
+            json.dumps(obs["safety"]) if obs.get("safety") is not None else None,
+            obs.get("observed_at") or now_iso,
+            now_iso,
+        ]
+
     def upsert_token_observation(self, obs: dict[str, Any]) -> None:
         now_iso = _utc_now_iso()
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO token_observations (
-                    mint, symbol, name, image_url, pair_address, dex_id, pool_identity_status,
-                    price_usd, price_native, market_cap_usd, liquidity_usd,
-                    volume_5m_usd, volume_1h_usd, volume_24h_usd,
-                    buys_5m, sells_5m, buys_1h, sells_1h,
-                    price_change_5m_pct, price_change_1h_pct, price_change_24h_pct,
-                    pair_age_seconds, pair_created_at, token_age_seconds, boost_amount,
-                    discovery_source, discovery_sources_json, is_new_discovery,
-                    market_state, rank_score, score_breakdown_json, rationale_json,
-                    evidence_json, risk_warnings_json, missing_data_json,
-                    safety_status, safety_json, observed_at, updated_at
-                ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?
-                )
-                ON CONFLICT (mint) DO UPDATE SET
-                    symbol = excluded.symbol,
-                    name = excluded.name,
-                    image_url = COALESCE(excluded.image_url, token_observations.image_url),
-                    pair_address = excluded.pair_address,
-                    dex_id = excluded.dex_id,
-                    pool_identity_status = excluded.pool_identity_status,
-                    price_usd = excluded.price_usd,
-                    price_native = excluded.price_native,
-                    market_cap_usd = excluded.market_cap_usd,
-                    liquidity_usd = excluded.liquidity_usd,
-                    volume_5m_usd = excluded.volume_5m_usd,
-                    volume_1h_usd = excluded.volume_1h_usd,
-                    volume_24h_usd = excluded.volume_24h_usd,
-                    buys_5m = excluded.buys_5m,
-                    sells_5m = excluded.sells_5m,
-                    buys_1h = excluded.buys_1h,
-                    sells_1h = excluded.sells_1h,
-                    price_change_5m_pct = excluded.price_change_5m_pct,
-                    price_change_1h_pct = excluded.price_change_1h_pct,
-                    price_change_24h_pct = excluded.price_change_24h_pct,
-                    pair_age_seconds = COALESCE(excluded.pair_age_seconds, token_observations.pair_age_seconds),
-                    pair_created_at = COALESCE(excluded.pair_created_at, token_observations.pair_created_at),
-                    token_age_seconds = COALESCE(excluded.token_age_seconds, token_observations.token_age_seconds),
-                    boost_amount = excluded.boost_amount,
-                    discovery_source = excluded.discovery_source,
-                    discovery_sources_json = excluded.discovery_sources_json,
-                    is_new_discovery = excluded.is_new_discovery,
-                    market_state = excluded.market_state,
-                    rank_score = excluded.rank_score,
-                    score_breakdown_json = excluded.score_breakdown_json,
-                    rationale_json = excluded.rationale_json,
-                    evidence_json = excluded.evidence_json,
-                    risk_warnings_json = excluded.risk_warnings_json,
-                    missing_data_json = excluded.missing_data_json,
-                    safety_status = excluded.safety_status,
-                    safety_json = COALESCE(excluded.safety_json, token_observations.safety_json),
-                    observed_at = excluded.observed_at,
-                    updated_at = excluded.updated_at
-                """,
-                [
-                    obs["mint"],
-                    obs.get("symbol", "UNKNOWN"),
-                    obs.get("name", ""),
-                    obs.get("image_url"),
-                    obs.get("pair_address", ""),
-                    obs.get("dex_id", ""),
-                    obs.get("pool_identity_status", "UNKNOWN"),
-                    float(obs.get("price_usd") or 0.0),
-                    obs.get("price_native"),
-                    float(obs.get("market_cap_usd") or 0.0),
-                    float(obs.get("liquidity_usd") or 0.0),
-                    float(obs.get("volume_5m_usd") or 0.0),
-                    float(obs.get("volume_1h_usd") or 0.0),
-                    float(obs.get("volume_24h_usd") or 0.0),
-                    int(obs.get("buys_5m") or 0),
-                    int(obs.get("sells_5m") or 0),
-                    int(obs.get("buys_1h") or 0),
-                    int(obs.get("sells_1h") or 0),
-                    float(obs.get("price_change_5m_pct") or 0.0),
-                    float(obs.get("price_change_1h_pct") or 0.0),
-                    float(obs.get("price_change_24h_pct") or 0.0),
-                    obs.get("pair_age_seconds"),
-                    obs.get("pair_created_at"),
-                    obs.get("token_age_seconds"),
-                    float(obs.get("boost_amount") or 0.0),
-                    obs.get("discovery_source", "DEXSCREENER"),
-                    json.dumps(obs.get("discovery_sources") or []),
-                    bool(obs.get("is_new_discovery", False)),
-                    obs.get("market_state", "INSUFFICIENT_EVIDENCE"),
-                    float(obs.get("rank_score") or 0.0),
-                    json.dumps(obs.get("score_breakdown") or {}),
-                    json.dumps(obs.get("rationale") or []),
-                    json.dumps(obs.get("evidence") or {}),
-                    json.dumps(obs.get("risk_warnings") or []),
-                    json.dumps(obs.get("missing_data") or []),
-                    obs.get("safety_status", "UNKNOWN"),
-                    json.dumps(obs["safety"]) if obs.get("safety") is not None else None,
-                    obs.get("observed_at") or now_iso,
-                    now_iso,
-                ],
-            )
+            self._conn.execute(self._UPSERT_OBS_SQL, self._obs_params(obs, now_iso))
+
+    def upsert_token_observations_batch(self, observations: list[dict[str, Any]]) -> int:
+        """Batch-upsert token observations in a single DuckDB transaction."""
+        if not observations:
+            return 0
+        now_iso = _utc_now_iso()
+        param_rows = [self._obs_params(obs, now_iso) for obs in observations]
+        with self.transaction() as conn:
+            conn.executemany(self._UPSERT_OBS_SQL, param_rows)
+        return len(param_rows)
 
     def _row_to_observation(self, cols: list[str], row: tuple[Any, ...]) -> dict[str, Any]:
         raw = dict(zip(cols, row))
@@ -733,47 +748,50 @@ class TerminalDatabase:
 
     # --- Persisted Recommendations ---
 
-    def insert_recommendation(self, rec: dict[str, Any]) -> None:
-        now_iso = _utc_now_iso()
+    _INSERT_REC_SQL = """
+        INSERT INTO recommendations (
+            id, mint, symbol, name, pair_address, discovery_source,
+            rank_score, market_state, price_usd, market_cap_usd, liquidity_usd, volume_1h_usd,
+            rationale_json, evidence_json, risk_warnings_json, missing_data_json,
+            safety_status, recommended_at, cycle_at, published_at,
+            outcome_enrollment_status, outcome_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (id) DO NOTHING
+    """
+
+    @staticmethod
+    def _rec_params(rec: dict[str, Any], now_iso: str) -> list[Any]:
         pub_iso = rec.get("published_at") or rec.get("recommended_at") or now_iso
         cyc_iso = rec.get("cycle_at") or pub_iso
+        return [
+            rec["id"],
+            rec["mint"],
+            rec.get("symbol", "UNKNOWN"),
+            rec.get("name", ""),
+            rec.get("pair_address", ""),
+            rec.get("discovery_source", "DEXSCREENER"),
+            float(rec.get("rank_score") or 0.0),
+            rec.get("market_state", "INSUFFICIENT_EVIDENCE"),
+            float(rec.get("price_usd") or 0.0),
+            float(rec.get("market_cap_usd") or 0.0),
+            float(rec.get("liquidity_usd") or 0.0),
+            float(rec.get("volume_1h_usd") or 0.0),
+            json.dumps(rec.get("rationale") or []),
+            json.dumps(rec.get("evidence") or {}),
+            json.dumps(rec.get("risk_warnings") or []),
+            json.dumps(rec.get("missing_data") or []),
+            rec.get("safety_status", "UNKNOWN"),
+            pub_iso,
+            cyc_iso,
+            pub_iso,
+            rec.get("outcome_enrollment_status", "ENROLLED"),
+            rec.get("outcome_id"),
+        ]
+
+    def insert_recommendation(self, rec: dict[str, Any]) -> None:
+        now_iso = _utc_now_iso()
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO recommendations (
-                    id, mint, symbol, name, pair_address, discovery_source,
-                    rank_score, market_state, price_usd, market_cap_usd, liquidity_usd, volume_1h_usd,
-                    rationale_json, evidence_json, risk_warnings_json, missing_data_json,
-                    safety_status, recommended_at, cycle_at, published_at,
-                    outcome_enrollment_status, outcome_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (id) DO NOTHING
-                """,
-                [
-                    rec["id"],
-                    rec["mint"],
-                    rec.get("symbol", "UNKNOWN"),
-                    rec.get("name", ""),
-                    rec.get("pair_address", ""),
-                    rec.get("discovery_source", "DEXSCREENER"),
-                    float(rec.get("rank_score") or 0.0),
-                    rec.get("market_state", "INSUFFICIENT_EVIDENCE"),
-                    float(rec.get("price_usd") or 0.0),
-                    float(rec.get("market_cap_usd") or 0.0),
-                    float(rec.get("liquidity_usd") or 0.0),
-                    float(rec.get("volume_1h_usd") or 0.0),
-                    json.dumps(rec.get("rationale") or []),
-                    json.dumps(rec.get("evidence") or {}),
-                    json.dumps(rec.get("risk_warnings") or []),
-                    json.dumps(rec.get("missing_data") or []),
-                    rec.get("safety_status", "UNKNOWN"),
-                    pub_iso,
-                    cyc_iso,
-                    pub_iso,
-                    rec.get("outcome_enrollment_status", "ENROLLED"),
-                    rec.get("outcome_id"),
-                ],
-            )
+            self._conn.execute(self._INSERT_REC_SQL, self._rec_params(rec, now_iso))
 
     def list_recommendations(self, *, mint: Optional[str] = None, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
@@ -854,77 +872,117 @@ class TerminalDatabase:
 
     # --- Recommendation Forward Outcomes (+1m, +5m, +15m, +30m) ---
 
+    _UPSERT_OUTCOME_SQL = """
+        INSERT INTO recommendation_outcomes (
+            id, recommendation_id, mint, symbol, pair_address,
+            rank_score, market_state,
+            baseline_price_usd, baseline_mc_usd, baseline_liq_usd, recommended_at,
+            price_1m_usd, return_1m_pct, status_1m,
+            price_5m_usd, return_5m_pct, status_5m,
+            price_15m_usd, return_15m_pct, status_15m,
+            price_30m_usd, return_30m_pct, status_30m,
+            mfe_pct, mae_pct, finalized, last_checked_at
+        ) VALUES (
+            ?, ?, ?, ?, ?,
+            ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?
+        )
+        ON CONFLICT (id) DO UPDATE SET
+            price_1m_usd = excluded.price_1m_usd,
+            return_1m_pct = excluded.return_1m_pct,
+            status_1m = excluded.status_1m,
+            price_5m_usd = excluded.price_5m_usd,
+            return_5m_pct = excluded.return_5m_pct,
+            status_5m = excluded.status_5m,
+            price_15m_usd = excluded.price_15m_usd,
+            return_15m_pct = excluded.return_15m_pct,
+            status_15m = excluded.status_15m,
+            price_30m_usd = excluded.price_30m_usd,
+            return_30m_pct = excluded.return_30m_pct,
+            status_30m = excluded.status_30m,
+            mfe_pct = excluded.mfe_pct,
+            mae_pct = excluded.mae_pct,
+            finalized = excluded.finalized,
+            last_checked_at = excluded.last_checked_at
+    """
+
+    @staticmethod
+    def _outcome_params(rec: dict[str, Any]) -> list[Any]:
+        return [
+            rec["id"],
+            rec["recommendation_id"],
+            rec["mint"],
+            rec.get("symbol", ""),
+            rec.get("pair_address", ""),
+            rec.get("rank_score"),
+            rec.get("market_state"),
+            rec.get("baseline_price_usd"),
+            rec.get("baseline_mc_usd"),
+            rec.get("baseline_liq_usd"),
+            rec["recommended_at"],
+            rec.get("price_1m_usd"),
+            rec.get("return_1m_pct"),
+            rec.get("status_1m", "PENDING"),
+            rec.get("price_5m_usd"),
+            rec.get("return_5m_pct"),
+            rec.get("status_5m", "PENDING"),
+            rec.get("price_15m_usd"),
+            rec.get("return_15m_pct"),
+            rec.get("status_15m", "PENDING"),
+            rec.get("price_30m_usd"),
+            rec.get("return_30m_pct"),
+            rec.get("status_30m", "PENDING"),
+            rec.get("mfe_pct"),
+            rec.get("mae_pct"),
+            bool(rec.get("finalized", False)),
+            rec.get("last_checked_at"),
+        ]
+
     def upsert_outcome(self, rec: dict[str, Any]) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO recommendation_outcomes (
-                    id, recommendation_id, mint, symbol, pair_address,
-                    rank_score, market_state,
-                    baseline_price_usd, baseline_mc_usd, baseline_liq_usd, recommended_at,
-                    price_1m_usd, return_1m_pct, status_1m,
-                    price_5m_usd, return_5m_pct, status_5m,
-                    price_15m_usd, return_15m_pct, status_15m,
-                    price_30m_usd, return_30m_pct, status_30m,
-                    mfe_pct, mae_pct, finalized, last_checked_at
-                ) VALUES (
-                    ?, ?, ?, ?, ?,
-                    ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?
-                )
-                ON CONFLICT (id) DO UPDATE SET
-                    price_1m_usd = excluded.price_1m_usd,
-                    return_1m_pct = excluded.return_1m_pct,
-                    status_1m = excluded.status_1m,
-                    price_5m_usd = excluded.price_5m_usd,
-                    return_5m_pct = excluded.return_5m_pct,
-                    status_5m = excluded.status_5m,
-                    price_15m_usd = excluded.price_15m_usd,
-                    return_15m_pct = excluded.return_15m_pct,
-                    status_15m = excluded.status_15m,
-                    price_30m_usd = excluded.price_30m_usd,
-                    return_30m_pct = excluded.return_30m_pct,
-                    status_30m = excluded.status_30m,
-                    mfe_pct = excluded.mfe_pct,
-                    mae_pct = excluded.mae_pct,
-                    finalized = excluded.finalized,
-                    last_checked_at = excluded.last_checked_at
-                """,
-                [
-                    rec["id"],
-                    rec["recommendation_id"],
-                    rec["mint"],
-                    rec.get("symbol", ""),
-                    rec.get("pair_address", ""),
-                    rec.get("rank_score"),
-                    rec.get("market_state"),
-                    rec.get("baseline_price_usd"),
-                    rec.get("baseline_mc_usd"),
-                    rec.get("baseline_liq_usd"),
-                    rec["recommended_at"],
-                    rec.get("price_1m_usd"),
-                    rec.get("return_1m_pct"),
-                    rec.get("status_1m", "PENDING"),
-                    rec.get("price_5m_usd"),
-                    rec.get("return_5m_pct"),
-                    rec.get("status_5m", "PENDING"),
-                    rec.get("price_15m_usd"),
-                    rec.get("return_15m_pct"),
-                    rec.get("status_15m", "PENDING"),
-                    rec.get("price_30m_usd"),
-                    rec.get("return_30m_pct"),
-                    rec.get("status_30m", "PENDING"),
-                    rec.get("mfe_pct"),
-                    rec.get("mae_pct"),
-                    bool(rec.get("finalized", False)),
-                    rec.get("last_checked_at"),
-                ],
-            )
+            self._conn.execute(self._UPSERT_OUTCOME_SQL, self._outcome_params(rec))
+
+    def upsert_outcomes_batch(self, records: list[dict[str, Any]]) -> int:
+        """Batch-upsert outcome records in a single DuckDB transaction."""
+        if not records:
+            return 0
+        param_rows = [self._outcome_params(r) for r in records]
+        with self.transaction() as conn:
+            conn.executemany(self._UPSERT_OUTCOME_SQL, param_rows)
+        return len(param_rows)
+
+    def persist_discovery_cycle_batch(
+        self,
+        *,
+        observations: list[dict[str, Any]],
+        recommendations: list[dict[str, Any]],
+        outcomes: list[dict[str, Any]],
+        prune: bool = False,
+    ) -> dict[str, int]:
+        """Atomically persist a discovery cycle's writes in ONE DuckDB transaction."""
+        now_iso = _utc_now_iso()
+        obs_params = [self._obs_params(o, now_iso) for o in observations]
+        rec_params = [self._rec_params(r, now_iso) for r in recommendations]
+        out_params = [self._outcome_params(o) for o in outcomes]
+        with self.transaction() as conn:
+            if obs_params:
+                conn.executemany(self._UPSERT_OBS_SQL, obs_params)
+            if out_params:
+                conn.executemany(self._UPSERT_OUTCOME_SQL, out_params)
+            if rec_params:
+                conn.executemany(self._INSERT_REC_SQL, rec_params)
+        if prune:
+            self.prune_bounded_tables()
+        return {
+            "observations": len(obs_params),
+            "recommendations": len(rec_params),
+            "outcomes": len(out_params),
+        }
 
     def list_outcomes(self, *, mint: Optional[str] = None, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
@@ -1002,9 +1060,22 @@ class TerminalDatabase:
                 "detail": "Database connection is closed",
             }
         try:
-            with self._lock:
+            acquired = self._lock.acquire(timeout=0.05)
+            if not acquired:
+                # Lock is actively held by an in-flight DB operation; connection is open and live.
+                return {
+                    "status": "ok",
+                    "path": self._raw_path,
+                    "schema_version": self._schema_version or SCHEMA_VERSION,
+                    "memory_limit": self._memory_limit,
+                    "threads": self._threads,
+                    "detail": "active_db_operation",
+                }
+            try:
                 probe = self._conn.execute("SELECT 1").fetchone()
-                version = self.get_schema_version()
+            finally:
+                self._lock.release()
+            version = self._schema_version or self.get_schema_version()
             if not probe or int(probe[0]) != 1:
                 raise RuntimeError("Unexpected probe result")
             return {

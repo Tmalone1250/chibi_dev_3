@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Compass,
@@ -82,6 +82,7 @@ export function TerminalShell() {
   const [initialLoaded, setInitialLoaded] = useState(false);
   const [refreshingCycle, setRefreshingCycle] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const inFlightLoadRef = useRef<Promise<void> | null>(null);
 
   useEffect(() => {
     try {
@@ -135,38 +136,46 @@ export function TerminalShell() {
     if (alRes.ok) setAlerts((await alRes.json()) as PriceAlertRecord[]);
   }, []);
 
-  // Silent background refresh that preserves scroll position and selected token
+  // Silent background refresh with single-flight guard to prevent overlapping refresh cycles
   const loadAll = useCallback(async () => {
-    try {
-      const [hRes, pRes, recRes, trRes, newRes, wlRes, outRes] = await Promise.all([
-        fetch("/api/health", { cache: "no-store" }),
-        fetch("/api/providers", { cache: "no-store" }),
-        fetch("/api/discovery/recommended?limit=30", { cache: "no-store" }),
-        fetch("/api/discovery/trending?limit=30", { cache: "no-store" }),
-        fetch("/api/discovery/new?limit=30", { cache: "no-store" }),
-        fetch("/api/watchlist", { cache: "no-store" }),
-        fetch("/api/outcomes?limit=40", { cache: "no-store" }),
-      ]);
-
-      if (hRes.ok) {
-        setHealth((await hRes.json()) as SystemHealthResponse);
-        setError(null);
-      } else {
-        const body = await hRes.json().catch(() => ({}));
-        setError(body.detail || `Backend unavailable (HTTP ${hRes.status})`);
-      }
-      if (pRes.ok) setProviders((await pRes.json()) as ProvidersHealthResponse);
-      if (recRes.ok) setRecommended(((await recRes.json()) as DiscoveryListResponse).items);
-      if (trRes.ok) setTrending(((await trRes.json()) as DiscoveryListResponse).items);
-      if (newRes.ok) setNewlyDiscovered(((await newRes.json()) as DiscoveryListResponse).items);
-      if (wlRes.ok) setWatchlist((await wlRes.json()) as WatchlistItem[]);
-      if (outRes.ok) setOutcomes((await outRes.json()) as RecommendationOutcomeItem[]);
-      await loadPaperData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Backend connection unavailable.");
-    } finally {
-      setInitialLoaded(true);
+    if (inFlightLoadRef.current) {
+      return inFlightLoadRef.current;
     }
+    const run = (async () => {
+      try {
+        const [hRes, pRes, recRes, trRes, newRes, wlRes, outRes] = await Promise.all([
+          fetch("/api/health", { cache: "no-store" }),
+          fetch("/api/providers", { cache: "no-store" }),
+          fetch("/api/discovery/recommended?limit=30", { cache: "no-store" }),
+          fetch("/api/discovery/trending?limit=30", { cache: "no-store" }),
+          fetch("/api/discovery/new?limit=30", { cache: "no-store" }),
+          fetch("/api/watchlist", { cache: "no-store" }),
+          fetch("/api/outcomes?limit=40", { cache: "no-store" }),
+        ]);
+
+        if (hRes.ok) {
+          setHealth((await hRes.json()) as SystemHealthResponse);
+          setError(null);
+        } else {
+          const body = await hRes.json().catch(() => ({}));
+          setError(body.detail || `Backend unavailable (HTTP ${hRes.status})`);
+        }
+        if (pRes.ok) setProviders((await pRes.json()) as ProvidersHealthResponse);
+        if (recRes.ok) setRecommended(((await recRes.json()) as DiscoveryListResponse).items);
+        if (trRes.ok) setTrending(((await trRes.json()) as DiscoveryListResponse).items);
+        if (newRes.ok) setNewlyDiscovered(((await newRes.json()) as DiscoveryListResponse).items);
+        if (wlRes.ok) setWatchlist((await wlRes.json()) as WatchlistItem[]);
+        if (outRes.ok) setOutcomes((await outRes.json()) as RecommendationOutcomeItem[]);
+        await loadPaperData();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Backend connection unavailable.");
+      } finally {
+        setInitialLoaded(true);
+        inFlightLoadRef.current = null;
+      }
+    })();
+    inFlightLoadRef.current = run;
+    return run;
   }, [loadPaperData]);
 
   useEffect(() => {

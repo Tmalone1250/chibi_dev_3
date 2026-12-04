@@ -12,17 +12,20 @@ import uvicorn
 
 from chibi.api.app import create_app
 from chibi.config import load_config
+from chibi.logging_utils import configure_safe_logging
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
 )
+configure_safe_logging()
 logger = logging.getLogger("chibi.main")
 
 
 def run() -> None:
     """Start the FastAPI backend server."""
     cfg = load_config()
+    configure_safe_logging(cfg)
     logger.info(
         "Starting CHIBI Terminal Foundation | api=http://%s:%d | db=%s | auth=%s | trading_authority=false",
         cfg.TERMINAL_HOST,
