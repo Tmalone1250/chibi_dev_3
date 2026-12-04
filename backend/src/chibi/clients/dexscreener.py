@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
 import time
 from typing import Any, Optional
@@ -10,7 +11,7 @@ import httpx
 
 from chibi.config import TerminalConfig
 from chibi.domain.models import CandidateToken
-from chibi.domain.pool_identity import is_valid_pool_address
+from chibi.domain.pool_identity import is_valid_pool_address, resolve_pool_identity_status
 
 logger = logging.getLogger("chibi.clients.dexscreener")
 
@@ -153,6 +154,35 @@ def select_pinned_dexscreener_pair(
     return None, "MISMATCHED_PAIR"
 
 
+async def search_dexscreener_pairs(
+    client: httpx.AsyncClient,
+    config: TerminalConfig,
+    query: str,
+) -> list[dict[str, Any]]:
+    """Search DexScreener for Solana pairs matching a name, symbol, or contract address."""
+    cleaned = query.strip()
+    if not cleaned:
+        return []
+    base = config.DEXSCREENER_BASE_URL.rstrip("/")
+    url = f"{base}/latest/dex/search"
+    try:
+        resp = await client.get(url, params={"q": cleaned}, timeout=10.0)
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        pairs = data.get("pairs") if isinstance(data, dict) else None
+        if not isinstance(pairs, list):
+            return []
+        return [
+            p
+            for p in pairs
+            if isinstance(p, dict) and str(p.get("chainId") or "").lower() == "solana"
+        ]
+    except Exception as exc:
+        logger.debug("DexScreener search error for %r: %s", cleaned, exc)
+        return []
+
+
 def pair_to_candidate(
     pair: dict[str, Any],
     *,
@@ -166,16 +196,29 @@ def pair_to_candidate(
     mint = str(base_token.get("address") or "").strip()
     symbol = str(base_token.get("symbol") or "UNKNOWN").strip()
     name = str(base_token.get("name") or symbol).strip()
+    pair_address = str(pair.get("pairAddress") or "").strip()
+    info = pair.get("info") if isinstance(pair.get("info"), dict) else {}
+    image_url = str(info.get("imageUrl") or "").strip() or None
 
     txns = pair.get("txns") or {}
     m5 = txns.get("m5") or {}
     h1 = txns.get("h1") or {}
+    h24 = txns.get("h24") or {}
     vol = pair.get("volume") or {}
     pc = pair.get("priceChange") or {}
     liq = pair.get("liquidity") or {}
 
     created_ms = pair.get("pairCreatedAt")
-    age_sec = max(0.0, now - (float(created_ms) / 1000.0)) if created_ms else 0.0
+    age_sec: Optional[float] = None
+    pair_created_at: Optional[str] = None
+    if created_ms:
+        try:
+            created_sec = float(created_ms) / 1000.0
+            if created_sec > 0:
+                age_sec = round(max(0.0, now - created_sec), 1)
+                pair_created_at = datetime.fromtimestamp(created_sec, tz=timezone.utc).isoformat()
+        except (TypeError, ValueError):
+            age_sec = None
 
     price_native_raw = pair.get("priceNative")
     try:
@@ -187,21 +230,30 @@ def pair_to_candidate(
         mint=mint,
         symbol=symbol,
         name=name,
-        pair_address=str(pair.get("pairAddress") or "").strip(),
+        image_url=image_url,
+        pair_address=pair_address,
         dex_id=str(pair.get("dexId") or "").strip(),
+        pool_identity_status=resolve_pool_identity_status(pair_address, mint),  # type: ignore[arg-type]
         price_usd=float(pair.get("priceUsd") or 0.0),
         price_native=price_native,
         market_cap_usd=float(pair.get("marketCap") or pair.get("fdv") or 0.0),
         liquidity_usd=float(liq.get("usd") or 0.0),
         volume_5m_usd=float(vol.get("m5") or 0.0),
         volume_1h_usd=float(vol.get("h1") or 0.0),
+        volume_24h_usd=float(vol.get("h24") or 0.0),
         buys_5m=int(m5.get("buys") or 0),
         sells_5m=int(m5.get("sells") or 0),
         buys_1h=int(h1.get("buys") or 0),
         sells_1h=int(h1.get("sells") or 0),
+        buys_24h=int(h24.get("buys") or 0),
+        sells_24h=int(h24.get("sells") or 0),
         price_change_5m_pct=float(pc.get("m5") or 0.0),
         price_change_1h_pct=float(pc.get("h1") or 0.0),
-        pair_age_seconds=round(age_sec, 1),
+        price_change_24h_pct=float(pc.get("h24") or 0.0),
+        pair_age_seconds=age_sec,
+        pair_created_at=pair_created_at,
         boost_amount=float(boost_amount),
         discovery_source=discovery_source,
+        discovery_sources=[discovery_source],
+        observed_at=datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
     )

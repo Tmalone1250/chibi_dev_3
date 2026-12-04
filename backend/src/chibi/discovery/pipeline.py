@@ -1,0 +1,771 @@
+"""Asynchronous Step 2 Discovery & Market Intelligence Pipeline (Read-Only, Zero Trading Authority).
+
+Discovers, deduplicates, enriches, ranks, and monitors Solana token candidates using
+the retained DexScreener, Jupiter, GeckoTerminal, Birdeye, RugCheck, and Helius clients.
+Does NOT generate PendingOrders, run LangGraph workflows, or execute transactions.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+import httpx
+
+from chibi.clients.birdeye import BirdeyeClient
+from chibi.clients.dexscreener import (
+    fetch_dexscreener_discovery_mints,
+    fetch_dexscreener_pairs_batched,
+    pair_to_candidate,
+    search_dexscreener_pairs,
+    select_best_solana_pair,
+)
+from chibi.clients.geckoterminal import (
+    GeckoTerminalClient,
+    evaluate_ohlcv_provenance,
+    normalize_and_filter_candles,
+)
+from chibi.clients.helius import HeliusClient, parse_helius_swap_event
+from chibi.clients.jupiter import IGNORED_MAJOR_MINTS, JupiterClient
+from chibi.config import TerminalConfig
+from chibi.discovery.market_snapshots import MarketSnapshotStore
+from chibi.discovery.outcomes import RecommendationOutcomeTracker
+from chibi.discovery.provider_health import ProviderHealthTracker
+from chibi.discovery.ranking import rank_candidate
+from chibi.discovery.safety import SafetyIntelligence
+from chibi.domain.models import (
+    CandidateToken,
+    DiscoveryStatusResponse,
+    OhlcvCandle,
+    OhlcvResponse,
+    RankedTokenItem,
+    RecommendationOutcomeItem,
+    SafetyReport,
+    TokenDetailResponse,
+)
+from chibi.domain.pool_identity import is_valid_pool_address, is_valid_pubkey
+
+logger = logging.getLogger("chibi.discovery.pipeline")
+
+MAX_SAFETY_CHECKS_PER_CYCLE = 10
+MAX_RECOMMENDATIONS_PERSISTED_PER_CYCLE = 12
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_iso_age(iso_str: str, now_ts: float) -> Optional[float]:
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return round(max(0.0, now_ts - dt.timestamp()), 1)
+    except Exception:
+        return None
+
+
+class DiscoveryPipeline:
+    """Single-flight bounded discovery, enrichment, ranking, search, and OHLCV service."""
+
+    def __init__(
+        self,
+        *,
+        config: TerminalConfig,
+        db: Any,
+        birdeye: BirdeyeClient,
+        gecko: GeckoTerminalClient,
+        helius: HeliusClient,
+        jupiter: JupiterClient,
+        health_tracker: ProviderHealthTracker,
+        safety: Optional[SafetyIntelligence] = None,
+        snapshots: Optional[MarketSnapshotStore] = None,
+        outcomes: Optional[RecommendationOutcomeTracker] = None,
+    ) -> None:
+        self._config = config
+        self._db = db
+        self._birdeye = birdeye
+        self._gecko = gecko
+        self._helius = helius
+        self._jupiter = jupiter
+        self._health = health_tracker
+        self._safety = safety or SafetyIntelligence(config, jupiter, health_tracker)
+        self._snapshots = snapshots or MarketSnapshotStore()
+        self._outcomes = outcomes or RecommendationOutcomeTracker(db, health_tracker)
+
+        self._cycle_lock = asyncio.Lock()
+        self._cycle_count: int = 0
+        self._last_cycle_at: Optional[str] = None
+        self._last_cycle_duration_ms: Optional[float] = None
+        self._last_error: Optional[str] = None
+        self._worker_running: bool = False
+        self._seen_mints: set[str] = {str(r["mint"]) for r in db.list_token_observations(limit=500)}
+
+    @property
+    def outcomes(self) -> RecommendationOutcomeTracker:
+        return self._outcomes
+
+    @property
+    def safety(self) -> SafetyIntelligence:
+        return self._safety
+
+    @property
+    def snapshots(self) -> MarketSnapshotStore:
+        return self._snapshots
+
+    def set_worker_running(self, running: bool) -> None:
+        self._worker_running = running
+
+    def get_status(self) -> DiscoveryStatusResponse:
+        obs = self._db.list_token_observations(limit=500)
+        wl = self._db.get_watchlist_mints()
+        rec_count = sum(1 for o in obs if float(o.get("rank_score") or 0.0) >= 25.0)
+        return DiscoveryStatusResponse(
+            enabled=self._config.DISCOVERY_ENABLED,
+            running=self._worker_running,
+            cycle_in_progress=self._cycle_lock.locked(),
+            cycle_count=self._cycle_count,
+            last_cycle_at=self._last_cycle_at,
+            last_cycle_duration_ms=self._last_cycle_duration_ms,
+            last_error=self._last_error,
+            tracked_candidates=len(obs),
+            recommended_count=rec_count,
+            watchlist_count=len(wl),
+            active_outcome_tracks=self._outcomes.active_count,
+            birdeye_queue_depth=len(getattr(self._birdeye, "_enrichment_queue", [])),
+            gecko_queue_depth=len(getattr(self._gecko, "_enrichment_queue", [])),
+            trading_authority=False,
+        )
+
+    async def run_discovery_cycle(self, http_client: httpx.AsyncClient) -> dict[str, Any]:
+        """Run one bounded, non-overlapping discovery + enrichment + ranking cycle."""
+        if self._cycle_lock.locked():
+            return {"skipped": True, "reason": "cycle_already_in_progress"}
+
+        async with self._cycle_lock:
+            started = time.monotonic()
+            now_ts = time.time()
+            now_iso = _utc_now_iso()
+            source_counts: dict[str, int] = {}
+            mint_sources: dict[str, list[str]] = {}
+            boost_by_mint: dict[str, float] = {}
+            jup_meta_by_mint: dict[str, dict[str, Any]] = {}
+            new_source_mints: set[str] = set()
+
+            def _register(mint: str, source: str, *, is_new_src: bool = False) -> None:
+                cleaned = (mint or "").strip()
+                if not cleaned or cleaned in IGNORED_MAJOR_MINTS or not is_valid_pubkey(cleaned):
+                    return
+                srcs = mint_sources.setdefault(cleaned, [])
+                if source not in srcs:
+                    srcs.append(source)
+                if is_new_src:
+                    new_source_mints.add(cleaned)
+
+            # 1. Gather discovery mints concurrently from retained market data clients
+            async def _fetch_dex() -> None:
+                try:
+                    mints, boosts = await fetch_dexscreener_discovery_mints(http_client, self._config)
+                    source_counts["dexscreener"] = len(mints)
+                    if mints:
+                        self._health.record_success("dexscreener")
+                    for m in mints:
+                        _register(m, "DEXSCREENER")
+                    boost_by_mint.update(boosts)
+                except Exception as exc:
+                    self._health.record_error("dexscreener", detail=str(exc))
+
+            async def _fetch_jup() -> None:
+                if not self._config.JUPITER_API_KEY.strip():
+                    source_counts["jupiter"] = 0
+                    return
+                try:
+                    items = await self._jupiter.fetch_discovery_mints(http_client)
+                    source_counts["jupiter"] = len(items)
+                    if items:
+                        self._health.record_success("jupiter")
+                    elif self._jupiter.get_telemetry_snapshot().get("discovery_backoff_active"):
+                        self._health.record_rate_limit("jupiter", detail="Jupiter discovery HTTP 429")
+                    for item in items:
+                        m = str(item.get("mint") or "").strip()
+                        if m:
+                            jup_meta_by_mint[m] = item
+                            _register(m, "JUPITER")
+                except Exception as exc:
+                    self._health.record_error("jupiter", detail=str(exc))
+
+            async def _fetch_gecko() -> None:
+                try:
+                    trending = await self._gecko.fetch_trending_mints(http_client)
+                    new_pools = await self._gecko.fetch_new_pools_mints(http_client)
+                    source_counts["geckoterminal_trending"] = len(trending)
+                    source_counts["geckoterminal_new"] = len(new_pools)
+                    if trending or new_pools:
+                        self._health.record_success("geckoterminal")
+                    elif self._gecko.is_backoff_active():
+                        self._health.record_rate_limit("geckoterminal", detail="GeckoTerminal HTTP 429")
+                    for m in trending:
+                        _register(m, "GECKO_TRENDING")
+                    for m in new_pools:
+                        _register(m, "GECKO_NEW_POOLS", is_new_src=True)
+                except Exception as exc:
+                    self._health.record_error("geckoterminal", detail=str(exc))
+
+            async def _fetch_birdeye() -> None:
+                if not self._birdeye.is_configured:
+                    source_counts["birdeye_new_listings"] = 0
+                    return
+                try:
+                    items = await self._birdeye.fetch_new_listings(http_client, limit=20)
+                    source_counts["birdeye_new_listings"] = len(items)
+                    if items:
+                        self._health.record_success("birdeye")
+                    elif self._birdeye.is_backoff_active():
+                        self._health.record_rate_limit("birdeye", detail="Birdeye HTTP 429 or CU cap")
+                    for item in items:
+                        m = (
+                            item.strip()
+                            if isinstance(item, str)
+                            else str((item or {}).get("address") or (item or {}).get("mint") or "").strip()
+                        )
+                        if m:
+                            _register(m, "BIRDEYE_NEW_LISTINGS", is_new_src=True)
+                except Exception as exc:
+                    self._health.record_error("birdeye", detail=str(exc))
+
+            try:
+                await asyncio.gather(_fetch_dex(), _fetch_jup(), _fetch_gecko(), _fetch_birdeye())
+
+                # Include watchlist mints so watched tokens stay fresh
+                watchlist_mints = self._db.get_watchlist_mints()
+                for wm in watchlist_mints:
+                    if is_valid_pubkey(wm) and wm not in mint_sources:
+                        mint_sources[wm] = ["WATCHLIST"]
+
+                all_mints = list(mint_sources.keys())[: self._config.DISCOVERY_MAX_CANDIDATES]
+                if not all_mints:
+                    self._cycle_count += 1
+                    self._last_cycle_at = now_iso
+                    self._last_cycle_duration_ms = round((time.monotonic() - started) * 1000.0, 1)
+                    return {
+                        "cycle": self._cycle_count,
+                        "discovered_mints": 0,
+                        "enriched_candidates": 0,
+                        "source_counts": source_counts,
+                    }
+
+                # 2. Batched DexScreener pair enrichment & Jupiter Token v2 enrichment
+                pairs = await fetch_dexscreener_pairs_batched(http_client, self._config, all_mints)
+                if pairs:
+                    self._health.record_success("dexscreener")
+
+                missing_jup = [m for m in all_mints if m not in jup_meta_by_mint]
+                if missing_jup and self._config.JUPITER_API_KEY.strip():
+                    extra_jup = await self._jupiter.enrich_mints(http_client, missing_jup[:60])
+                    if extra_jup:
+                        self._health.record_success("jupiter")
+                    jup_meta_by_mint.update(extra_jup)
+
+                candidates: list[CandidateToken] = []
+                for mint in all_mints:
+                    pair = select_best_solana_pair(pairs, mint)
+                    if not pair:
+                        continue
+                    srcs = mint_sources.get(mint) or ["DEXSCREENER"]
+                    cand = pair_to_candidate(
+                        pair,
+                        discovery_source=srcs[0],
+                        boost_amount=boost_by_mint.get(mint, 0.0),
+                        now_ts=now_ts,
+                    )
+                    cand.discovery_sources = srcs
+                    cand.is_new_discovery = (mint not in self._seen_mints) or (mint in new_source_mints)
+                    jmeta = jup_meta_by_mint.get(mint)
+                    if jmeta:
+                        cand.jup_organic_score = jmeta.get("organic_score")
+                        cand.jup_is_sus = jmeta.get("is_sus")
+                        cand.jup_meta = jmeta
+                        if not cand.name and jmeta.get("name"):
+                            cand.name = str(jmeta["name"])
+                    if is_valid_pool_address(cand.pair_address, cand.mint):
+                        self._snapshots.record(
+                            cand.mint,
+                            pair_address=cand.pair_address,
+                            price_usd=cand.price_usd,
+                            market_cap_usd=cand.market_cap_usd,
+                            liquidity_usd=cand.liquidity_usd,
+                            volume_1h_usd=cand.volume_1h_usd,
+                            volume_5m_usd=cand.volume_5m_usd,
+                            buys_5m=cand.buys_5m,
+                            sells_5m=cand.sells_5m,
+                            ts=now_ts,
+                        )
+                    candidates.append(cand)
+                    self._seen_mints.add(mint)
+
+                # 3. Enqueue bounded background OHLCV / Birdeye enrichment for top active candidates
+                top_for_enrich = sorted(
+                    candidates,
+                    key=lambda c: (c.volume_5m_usd * 4.0) + c.volume_1h_usd,
+                    reverse=True,
+                )[:12]
+                for c in top_for_enrich:
+                    if is_valid_pool_address(c.pair_address, c.mint):
+                        if self._birdeye.is_configured:
+                            self._birdeye.enqueue_enrichment(c.mint, c.pair_address)
+                        self._gecko.enqueue_ohlcv_enrichment(c.pair_address, aggregate=5)
+
+                # Process bounded ticks of enrichment queues without blocking
+                if self._birdeye.is_configured:
+                    be_done = await self._birdeye.process_enrichment_queue(http_client, snapshots=self._snapshots)
+                    if be_done > 0:
+                        self._health.record_success("birdeye")
+                gecko_done = await self._gecko.process_enrichment_queue(http_client)
+                if gecko_done > 0:
+                    self._health.record_success("geckoterminal")
+
+                # 4. Non-executing safety intelligence for top candidates (TTL cached)
+                safety_targets = [c for c in top_for_enrich[:MAX_SAFETY_CHECKS_PER_CYCLE]]
+                prefetched_shield: Optional[dict[str, Any]] = None
+                if safety_targets and self._config.JUPITER_API_KEY.strip():
+                    prefetched_shield = await self._jupiter.fetch_shield_batch(
+                        http_client, [c.mint for c in safety_targets]
+                    )
+
+                safety_by_mint: dict[str, SafetyReport] = {}
+                for c in candidates:
+                    cached_safety = self._safety.get_cached(c.mint)
+                    if cached_safety is not None:
+                        safety_by_mint[c.mint] = cached_safety
+
+                for c in safety_targets:
+                    if c.mint not in safety_by_mint:
+                        safety_by_mint[c.mint] = await self._safety.evaluate(
+                            http_client,
+                            c.mint,
+                            jup_is_sus=c.jup_is_sus,
+                            prefetched_shield=prefetched_shield,
+                        )
+
+                # 5. Rank candidates, persist observations, and persist top recommendation snapshots
+                ranked_items: list[RankedTokenItem] = []
+                for c in candidates:
+                    ms_summary = self._snapshots.summarize(
+                        c.mint,
+                        pair_address=c.pair_address,
+                        fallback_vol_5m_usd=c.volume_5m_usd,
+                        fallback_vol_1h_usd=c.volume_1h_usd,
+                        fallback_price_change_5m_pct=c.price_change_5m_pct,
+                        now_ts=now_ts,
+                    )
+                    ranked = rank_candidate(
+                        c,
+                        market_state_summary=ms_summary,
+                        safety=safety_by_mint.get(c.mint),
+                        in_watchlist=(c.mint in watchlist_mints),
+                        stale_threshold_seconds=self._config.DISCOVERY_STALE_SECONDS,
+                        now_ts=now_ts,
+                    )
+                    ranked_items.append(ranked)
+                    self._db.upsert_token_observation(ranked.model_dump())
+
+                ranked_items.sort(key=lambda r: (r.rank_score, r.volume_5m_usd), reverse=True)
+
+                persisted_recs = 0
+                for item in ranked_items[:MAX_RECOMMENDATIONS_PERSISTED_PER_CYCLE]:
+                    if item.price_usd <= 0 or item.rank_score < 20.0:
+                        continue
+                    rec_id = f"rec-{uuid.uuid4().hex[:12]}"
+                    self._db.insert_recommendation(
+                        {
+                            "id": rec_id,
+                            "mint": item.mint,
+                            "symbol": item.symbol,
+                            "name": item.name,
+                            "pair_address": item.pair_address,
+                            "discovery_source": item.discovery_source,
+                            "rank_score": item.rank_score,
+                            "market_state": item.market_state,
+                            "price_usd": item.price_usd,
+                            "market_cap_usd": item.market_cap_usd,
+                            "liquidity_usd": item.liquidity_usd,
+                            "volume_1h_usd": item.volume_1h_usd,
+                            "rationale": item.rationale,
+                            "evidence": item.evidence,
+                            "risk_warnings": item.risk_warnings,
+                            "missing_data": item.missing_data,
+                            "safety_status": item.safety_status,
+                            "recommended_at": now_iso,
+                        }
+                    )
+                    self._outcomes.record_recommendation(
+                        recommendation_id=rec_id,
+                        mint=item.mint,
+                        symbol=item.symbol,
+                        pair_address=item.pair_address,
+                        rank_score=item.rank_score,
+                        market_state=item.market_state,
+                        baseline_price_usd=item.price_usd,
+                        baseline_mc_usd=item.market_cap_usd,
+                        baseline_liq_usd=item.liquidity_usd,
+                        recommended_at=now_iso,
+                        now_ts=now_ts,
+                    )
+                    persisted_recs += 1
+
+                self._db.prune_bounded_tables()
+                self._cycle_count += 1
+                self._last_cycle_at = now_iso
+                self._last_cycle_duration_ms = round((time.monotonic() - started) * 1000.0, 1)
+                self._last_error = None
+
+                return {
+                    "cycle": self._cycle_count,
+                    "discovered_mints": len(all_mints),
+                    "enriched_candidates": len(ranked_items),
+                    "persisted_recommendations": persisted_recs,
+                    "source_counts": source_counts,
+                    "duration_ms": self._last_cycle_duration_ms,
+                }
+            except Exception as exc:
+                self._last_error = str(exc)
+                logger.exception("Discovery cycle failed: %s", exc)
+                return {"error": str(exc), "source_counts": source_counts}
+
+    def _hydrate_item(self, row: dict[str, Any], watchlist_mints: set[str], now_ts: float) -> RankedTokenItem:
+        age = _parse_iso_age(str(row.get("observed_at") or ""), now_ts)
+        is_stale = bool(age is not None and age > self._config.DISCOVERY_STALE_SECONDS)
+        missing = list(row.get("missing_data") or [])
+        warnings = list(row.get("risk_warnings") or [])
+        if is_stale and "observation_stale" not in missing:
+            missing.append("observation_stale")
+        if is_stale and not any("stale" in w.lower() for w in warnings):
+            warnings.append(f"Observation is stale ({int(age or 0)}s old).")
+
+        payload = dict(row)
+        payload["data_age_seconds"] = age
+        payload["is_stale"] = is_stale
+        payload["missing_data"] = missing
+        payload["risk_warnings"] = warnings
+        payload["in_watchlist"] = str(row.get("mint") or "") in watchlist_mints
+        return RankedTokenItem.model_validate(payload)
+
+    def get_recommended(self, *, limit: int = 25) -> list[RankedTokenItem]:
+        now_ts = time.time()
+        wl = self._db.get_watchlist_mints()
+        rows = self._db.list_token_observations(limit=250)
+        items = [self._hydrate_item(r, wl, now_ts) for r in rows]
+        items.sort(key=lambda x: (not x.is_stale, x.rank_score, x.volume_5m_usd), reverse=True)
+        return items[:limit]
+
+    def get_trending(self, *, limit: int = 25) -> list[RankedTokenItem]:
+        now_ts = time.time()
+        wl = self._db.get_watchlist_mints()
+        rows = self._db.list_token_observations(limit=250)
+        items = [self._hydrate_item(r, wl, now_ts) for r in rows]
+        items.sort(
+            key=lambda x: (
+                (x.volume_5m_usd * 6.0) + x.volume_1h_usd + ((x.buys_5m + x.sells_5m) * 150.0),
+                x.rank_score,
+            ),
+            reverse=True,
+        )
+        return items[:limit]
+
+    def get_newly_discovered(self, *, limit: int = 25) -> list[RankedTokenItem]:
+        now_ts = time.time()
+        wl = self._db.get_watchlist_mints()
+        rows = self._db.list_token_observations(limit=250)
+        items = [self._hydrate_item(r, wl, now_ts) for r in rows]
+        new_items = [
+            x
+            for x in items
+            if x.is_new_discovery
+            or x.discovery_source in ("GECKO_NEW_POOLS", "BIRDEYE_NEW_LISTINGS")
+            or (x.pair_age_seconds is not None and x.pair_age_seconds <= 21600.0)
+        ]
+        target = new_items if new_items else items
+        target.sort(
+            key=lambda x: (
+                x.pair_age_seconds if x.pair_age_seconds is not None else 1e12,
+                -x.rank_score,
+            )
+        )
+        return target[:limit]
+
+    async def search_tokens(
+        self,
+        http_client: httpx.AsyncClient,
+        query: str,
+        *,
+        limit: int = 20,
+    ) -> list[RankedTokenItem]:
+        """Search by name, symbol, or Solana contract address across local DB + live DexScreener."""
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+
+        now_ts = time.time()
+        wl = self._db.get_watchlist_mints()
+        results_by_mint: dict[str, RankedTokenItem] = {}
+
+        # 1. Local observations first
+        for row in self._db.search_token_observations(cleaned, limit=limit):
+            item = self._hydrate_item(row, wl, now_ts)
+            results_by_mint[item.mint] = item
+
+        # 2. Direct mint lookup or live DexScreener search
+        live_pairs: list[dict[str, Any]] = []
+        if is_valid_pubkey(cleaned):
+            live_pairs = await fetch_dexscreener_pairs_batched(http_client, self._config, [cleaned])
+        else:
+            live_pairs = await search_dexscreener_pairs(http_client, self._config, cleaned)
+        if live_pairs:
+            self._health.record_success("dexscreener")
+
+        best_by_mint: dict[str, dict[str, Any]] = {}
+        for p in live_pairs:
+            m = str((p.get("baseToken") or {}).get("address") or "").strip()
+            if not m or not is_valid_pubkey(m):
+                continue
+            prev = best_by_mint.get(m)
+            if prev is None or float((p.get("liquidity") or {}).get("usd") or 0.0) > float(
+                (prev.get("liquidity") or {}).get("usd") or 0.0
+            ):
+                best_by_mint[m] = p
+
+        for mint, pair in list(best_by_mint.items())[:limit]:
+            cand = pair_to_candidate(pair, discovery_source="SEARCH", now_ts=now_ts)
+            ms_summary = self._snapshots.summarize(
+                cand.mint,
+                pair_address=cand.pair_address,
+                fallback_vol_5m_usd=cand.volume_5m_usd,
+                fallback_vol_1h_usd=cand.volume_1h_usd,
+                fallback_price_change_5m_pct=cand.price_change_5m_pct,
+                now_ts=now_ts,
+            )
+            ranked = rank_candidate(
+                cand,
+                market_state_summary=ms_summary,
+                safety=self._safety.get_cached(mint),
+                in_watchlist=(mint in wl),
+                stale_threshold_seconds=self._config.DISCOVERY_STALE_SECONDS,
+                now_ts=now_ts,
+            )
+            results_by_mint[mint] = ranked
+            self._db.upsert_token_observation(ranked.model_dump())
+
+        out = list(results_by_mint.values())
+        out.sort(
+            key=lambda x: (
+                x.mint.lower() == cleaned.lower(),
+                x.symbol.lower() == cleaned.lower(),
+                x.liquidity_usd,
+                x.rank_score,
+            ),
+            reverse=True,
+        )
+        return out[:limit]
+
+    async def get_token_detail(
+        self,
+        http_client: httpx.AsyncClient,
+        mint: str,
+    ) -> Optional[TokenDetailResponse]:
+        """Return full token details, safety report, outcomes, and optional Helius swap summary."""
+        cleaned = mint.strip()
+        if not is_valid_pubkey(cleaned):
+            return None
+
+        now_ts = time.time()
+        wl = self._db.get_watchlist_mints()
+        existing = self._db.get_token_observation(cleaned)
+
+        # Refresh live pair snapshot from DexScreener
+        pairs = await fetch_dexscreener_pairs_batched(http_client, self._config, [cleaned])
+        pair = select_best_solana_pair(pairs, cleaned)
+        if pair:
+            self._health.record_success("dexscreener")
+            prev_sources = list(existing.get("discovery_sources") or []) if existing else []
+            primary_src = prev_sources[0] if prev_sources else "DIRECT_LOOKUP"
+            cand = pair_to_candidate(pair, discovery_source=primary_src, now_ts=now_ts)
+            cand.discovery_sources = prev_sources or [primary_src]
+            safety_report = await self._safety.evaluate(http_client, cleaned)
+            ms_summary = self._snapshots.summarize(
+                cand.mint,
+                pair_address=cand.pair_address,
+                fallback_vol_5m_usd=cand.volume_5m_usd,
+                fallback_vol_1h_usd=cand.volume_1h_usd,
+                fallback_price_change_5m_pct=cand.price_change_5m_pct,
+                now_ts=now_ts,
+            )
+            token_item = rank_candidate(
+                cand,
+                market_state_summary=ms_summary,
+                safety=safety_report,
+                in_watchlist=(cleaned in wl),
+                stale_threshold_seconds=self._config.DISCOVERY_STALE_SECONDS,
+                now_ts=now_ts,
+            )
+            self._db.upsert_token_observation(token_item.model_dump())
+        elif existing:
+            token_item = self._hydrate_item(existing, wl, now_ts)
+        else:
+            return None
+
+        # Optional read-only Helius recent pool swap summary (bounded to 1 page)
+        helius_summary: Optional[dict[str, Any]] = None
+        if self._config.HELIUS_API_KEY.strip() and is_valid_pool_address(token_item.pair_address, cleaned):
+            try:
+                lte = int(now_ts)
+                gte = lte - 900
+                txs, pages = await self._helius.fetch_pool_swaps(
+                    http_client,
+                    pool_address=token_item.pair_address,
+                    gte_time=gte,
+                    lte_time=lte,
+                    max_pages=1,
+                )
+                self._health.record_success("helius")
+                parsed_swaps = [
+                    ev
+                    for tx in txs
+                    if (ev := parse_helius_swap_event(tx, tracked_wallets=set(), strict_roster=False)) is not None
+                ]
+                helius_summary = {
+                    "window_seconds": 900,
+                    "pages_scanned": pages,
+                    "raw_tx_count": len(txs),
+                    "parsed_swaps": len(parsed_swaps),
+                    "buys": sum(1 for e in parsed_swaps if e["side"] == "BUY"),
+                    "sells": sum(1 for e in parsed_swaps if e["side"] == "SELL"),
+                }
+            except Exception as exc:
+                self._health.record_error("helius", detail=str(exc))
+                helius_summary = {"error": "Helius on-chain swap lookup unavailable"}
+
+        outcome_rows = self._db.list_outcomes(mint=cleaned, limit=10)
+        outcomes = [RecommendationOutcomeItem.model_validate(r) for r in outcome_rows]
+        return TokenDetailResponse(
+            token=token_item,
+            recent_outcomes=outcomes,
+            helius_recent_swaps=helius_summary,
+            trading_authority=False,
+        )
+
+    async def get_ohlcv(
+        self,
+        http_client: httpx.AsyncClient,
+        *,
+        mint: str,
+        timeframe: str = "5m",
+        pair_address: Optional[str] = None,
+    ) -> OhlcvResponse:
+        """Fetch validated OHLCV candles via Birdeye v3 with GeckoTerminal fallback."""
+        tf = timeframe if timeframe in ("1m", "5m", "15m") else "5m"
+        resolved_pair = (pair_address or "").strip()
+        if not resolved_pair:
+            obs = self._db.get_token_observation(mint)
+            if obs:
+                resolved_pair = str(obs.get("pair_address") or "").strip()
+
+        if not is_valid_pool_address(resolved_pair, mint):
+            return OhlcvResponse(
+                mint=mint,
+                pair_address=resolved_pair,
+                timeframe=tf,
+                provider="none",
+                source="unavailable",
+                stale=True,
+                error="Valid Solana pool address is required for OHLCV.",
+                candles=[],
+            )
+
+        now_ts = time.time()
+        agg = {"1m": 1, "5m": 5, "15m": 15}[tf]
+        bar_seconds = agg * 60
+
+        # 1. Try Birdeye OHLCV v3 when configured and within CU budget
+        if self._birdeye.is_configured:
+            be_res = await self._birdeye.fetch_ohlcv_v3(
+                http_client,
+                resolved_pair,
+                is_pair=True,
+                interval=tf,
+                limit=60,
+            )
+            if be_res.candles:
+                self._health.record_success("birdeye")
+                normalized = normalize_and_filter_candles(
+                    be_res.candles, bar_seconds=bar_seconds, decision_ts=now_ts
+                )
+                age = round(max(0.0, now_ts - be_res.last_ok_at), 1) if be_res.last_ok_at else None
+                return OhlcvResponse(
+                    mint=mint,
+                    pair_address=resolved_pair,
+                    timeframe=tf,
+                    provider="birdeye",
+                    source=be_res.source,
+                    stale=be_res.source not in ("network_200", "cache_fresh", "birdeye_200", "birdeye_cache_fresh"),
+                    data_age_seconds=age,
+                    error=be_res.error,
+                    candles=[
+                        OhlcvCandle(
+                            timestamp=c.timestamp,
+                            open=c.open,
+                            high=c.high,
+                            low=c.low,
+                            close=c.close,
+                            volume=c.volume,
+                        )
+                        for c in normalized
+                    ],
+                )
+            if self._birdeye.is_backoff_active():
+                self._health.record_rate_limit("birdeye", detail="Birdeye OHLCV backoff or CU limit")
+
+        # 2. Fallback to GeckoTerminal OHLCV with strict candle validation & provenance
+        gt_res = await self._gecko.fetch_ohlcv(http_client, resolved_pair, aggregate=agg, limit=60)
+        if gt_res.candles:
+            self._health.record_success("geckoterminal")
+        elif self._gecko.is_backoff_active():
+            self._health.record_rate_limit("geckoterminal", detail="GeckoTerminal OHLCV HTTP 429")
+        elif gt_res.error:
+            self._health.record_error("geckoterminal", detail=gt_res.error, status_code=gt_res.last_status or None)
+
+        normalized = normalize_and_filter_candles(
+            gt_res.candles, bar_seconds=bar_seconds, decision_ts=now_ts
+        )
+        eligible, prov_reason = evaluate_ohlcv_provenance(
+            gt_res,
+            max_cache_age_seconds=self._config.OHLCV_CACHE_SECONDS,
+            now_ts=now_ts,
+        )
+        age = round(max(0.0, now_ts - gt_res.last_ok_at), 1) if gt_res.last_ok_at else None
+        return OhlcvResponse(
+            mint=mint,
+            pair_address=resolved_pair,
+            timeframe=tf,
+            provider="geckoterminal",
+            source=gt_res.source,
+            stale=not eligible,
+            data_age_seconds=age,
+            error=gt_res.error or (None if eligible else prov_reason),
+            candles=[
+                OhlcvCandle(
+                    timestamp=c.timestamp,
+                    open=c.open,
+                    high=c.high,
+                    low=c.low,
+                    close=c.close,
+                    volume=c.volume,
+                )
+                for c in normalized
+            ],
+        )

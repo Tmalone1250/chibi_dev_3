@@ -6,6 +6,7 @@ from chibi.clients.dexscreener import (
     fetch_dexscreener_pair_by_address,
     fetch_dexscreener_pairs_batched,
     pair_to_candidate,
+    search_dexscreener_pairs,
     select_best_solana_pair,
     select_pinned_dexscreener_pair,
 )
@@ -27,6 +28,7 @@ __all__ = [
     "fetch_rugcheck_summary",
     "pair_to_candidate",
     "parse_helius_swap_event",
+    "search_dexscreener_pairs",
     "select_best_solana_pair",
     "select_pinned_dexscreener_pair",
     "verify_helius_auth",

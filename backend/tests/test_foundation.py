@@ -39,6 +39,9 @@ def test_config_defaults_and_isolation() -> None:
     assert "chibi_agent.duckdb" not in cfg.TERMINAL_DUCKDB_PATH
     assert cfg.DUCKDB_MEMORY_LIMIT == "256MB"
     assert cfg.DUCKDB_THREADS == 2
+    assert cfg.BIRDEYE_MONTHLY_CU_BUDGET == 2_500_000
+    assert cfg.BIRDEYE_MAX_CU_PER_DAY == 75_000
+    assert cfg.BIRDEYE_MAX_CU_PER_MINUTE == 1_200
     assert "http://localhost:3000" in cfg.cors_origins_list()
 
 
@@ -48,7 +51,7 @@ def test_isolated_duckdb_initialization_and_health(tmp_path: Path) -> None:
     try:
         assert db_file.exists()
         assert db.get_schema_version() == SCHEMA_VERSION
-        assert db.get_metadata("foundation_phase") == "step-1-foundation"
+        assert db.get_metadata("foundation_phase") == "step-2-discovery"
 
         db.set_metadata("smoke_key", "ok")
         assert db.get_metadata("smoke_key") == "ok"
@@ -130,7 +133,7 @@ def test_health_and_authenticated_providers_endpoints(tmp_path: Path) -> None:
         TERMINAL_API_KEY="test-secret-key",
         TERMINAL_DUCKDB_PATH=str(tmp_path / "terminal.duckdb"),
     )
-    app = create_app(config=cfg)
+    app = create_app(config=cfg, enable_background_workers=False)
     with TestClient(app) as client:
         # Unauthenticated liveness/readiness endpoint
         health_resp = client.get("/health")
@@ -170,16 +173,13 @@ def test_no_trading_or_autonomous_routes_exist(tmp_path: Path) -> None:
         _env_file=None,  # type: ignore[call-arg]
         TERMINAL_DUCKDB_PATH=str(tmp_path / "routes_check.duckdb"),
     )
-    app = create_app(config=cfg)
+    app = create_app(config=cfg, enable_background_workers=False)
     try:
-        paths = {route.path for route in app.routes}
-        # Only health + standard OpenAPI/docs routes
-        api_paths = {p for p in paths if not p.startswith(("/openapi", "/docs", "/redoc"))}
-        assert api_paths == {"/health", "/api/v1/health/providers"}
-
-        # Ensure no POST/PUT/PATCH/DELETE methods exist on any route
-        for route in app.routes:
-            methods = getattr(route, "methods", set()) or set()
-            assert not (methods & {"POST", "PUT", "PATCH", "DELETE"})
+        api_paths = set(app.openapi()["paths"].keys())
+        # Every route must be strictly health, discovery, token info, watchlist, or outcome observation
+        forbidden_keywords = ("order", "trade", "swap", "execute", "sign", "wallet", "position", "protection", "webhook", "telegram")
+        for path in api_paths:
+            low = path.lower()
+            assert not any(k in low for k in forbidden_keywords), f"Forbidden route detected: {path}"
     finally:
         app.state.db.close()

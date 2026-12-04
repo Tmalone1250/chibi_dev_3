@@ -34,6 +34,7 @@ dashboard/.next/
 dashboard/out/
 dashboard/playwright-report/
 dashboard/test-results/
+*.tsbuildinfo
 .vercel/
 
 # OS / Editor

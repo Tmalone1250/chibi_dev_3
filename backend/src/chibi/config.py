@@ -1,10 +1,11 @@
-"""Minimal Pydantic settings configuration for the CHIBI Manual Trading Terminal.
+"""Pydantic settings configuration for CHIBI Manual Trading Terminal (Step 2).
 
-Step 1 foundation configuration:
+Includes:
 - Server, Bearer API authentication, and CORS.
-- Isolated terminal DuckDB path and Raspberry Pi-safe memory/thread limits.
-- Read-only / quote-only market data provider configuration, rate limits, and cache TTLs.
-- Contains zero autonomous trading, AI orchestration, or wallet-signing settings.
+- Isolated terminal DuckDB path with hard rejection of legacy autonomous DB paths.
+- Bounded discovery, safety screening, and forward outcome tracking intervals.
+- Market data provider configuration with Birdeye Lite 2,500,000 CU/month budget.
+- Zero autonomous trading, AI orchestration, or wallet-signing settings.
 """
 
 from __future__ import annotations
@@ -12,8 +13,40 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+FORBIDDEN_LEGACY_DB_NAMES = frozenset(
+    {
+        "chibi_agent.duckdb",
+        "chibi_agent.duckdb.wal",
+        "chibi_research.duckdb",
+        "chibi_research.duckdb.wal",
+    }
+)
+
+
+def validate_isolated_db_path(raw_path: str) -> str:
+    """Reject any path targeting legacy autonomous trading databases."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        raise ValueError("TERMINAL_DUCKDB_PATH cannot be empty")
+    if cleaned == ":memory:":
+        return cleaned
+
+    p = Path(cleaned)
+    name_lower = p.name.lower()
+    if name_lower in FORBIDDEN_LEGACY_DB_NAMES or "chibi_agent" in name_lower:
+        raise ValueError(
+            f"Refusing to open legacy autonomous database path: {cleaned!r}. "
+            "Use an isolated terminal database path such as data/chibi_terminal.duckdb."
+        )
+    parts_lower = {part.lower() for part in p.parts}
+    if "chibi_dev_2" in parts_lower:
+        raise ValueError(
+            f"Refusing to open database inside legacy chibi_dev_2 directory: {cleaned!r}."
+        )
+    return cleaned
 
 
 class TerminalConfig(BaseSettings):
@@ -36,17 +69,27 @@ class TerminalConfig(BaseSettings):
     DUCKDB_MEMORY_LIMIT: str = "256MB"
     DUCKDB_THREADS: int = Field(default=2, ge=1, le=16)
 
-    # --- Birdeye ---
+    # --- Bounded Discovery & Outcome Workers (Read-Only) ---
+    DISCOVERY_ENABLED: bool = True
+    DISCOVERY_POLL_SECONDS: float = Field(default=30.0, ge=5.0, le=600.0)
+    DISCOVERY_MAX_CANDIDATES: int = Field(default=120, ge=10, le=500)
+    DISCOVERY_STALE_SECONDS: float = Field(default=180.0, ge=30.0, le=3600.0)
+    OUTCOME_POLL_SECONDS: float = Field(default=60.0, ge=10.0, le=600.0)
+    SAFETY_CACHE_TTL_SECONDS: float = Field(default=300.0, ge=10.0, le=3600.0)
+    SAFETY_MAX_TOP10_HOLDERS_PCT: float = Field(default=35.0, ge=1.0, le=100.0)
+    SAFETY_MIN_LP_LOCKED_PCT: float = Field(default=50.0, ge=0.0, le=100.0)
+
+    # --- Birdeye (Lite budget: 2,500,000 CU/month) ---
     BIRDEYE_ENABLED: bool = True
     BIRDEYE_API_KEY: str = ""
     BIRDEYE_BASE_URL: str = "https://public-api.birdeye.so"
     BIRDEYE_WS_ENABLED: bool = False
     BIRDEYE_RATE_LIMIT_RPS: float = Field(default=10.0, gt=0.0)
     BIRDEYE_MAX_CONCURRENT_REQUESTS: int = Field(default=3, ge=1, le=16)
-    BIRDEYE_MONTHLY_CU_BUDGET: int = Field(default=3_000_000, ge=1)
+    BIRDEYE_MONTHLY_CU_BUDGET: int = Field(default=2_500_000, ge=1)
     BIRDEYE_CU_HARD_STOP_PCT: float = Field(default=0.90, gt=0.0, le=1.0)
-    BIRDEYE_MAX_CU_PER_DAY: int = Field(default=100_000, ge=1)
-    BIRDEYE_MAX_CU_PER_MINUTE: int = Field(default=1_500, ge=1)
+    BIRDEYE_MAX_CU_PER_DAY: int = Field(default=75_000, ge=1)
+    BIRDEYE_MAX_CU_PER_MINUTE: int = Field(default=1_200, ge=1)
     BIRDEYE_OHLCV_CACHE_SECONDS: float = Field(default=60.0, ge=1.0)
     BIRDEYE_TXS_CACHE_SECONDS: float = Field(default=45.0, ge=1.0)
     BIRDEYE_OVERVIEW_CACHE_SECONDS: float = Field(default=60.0, ge=1.0)
@@ -88,6 +131,11 @@ class TerminalConfig(BaseSettings):
 
     # --- RugCheck ---
     RUGCHECK_BASE_URL: str = "https://api.rugcheck.xyz/v1"
+
+    @field_validator("TERMINAL_DUCKDB_PATH")
+    @classmethod
+    def _validate_db_path(cls, value: str) -> str:
+        return validate_isolated_db_path(value)
 
     def cors_origins_list(self) -> list[str]:
         """Parse comma-separated CORS origins into a deduplicated list."""

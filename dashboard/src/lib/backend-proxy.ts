@@ -95,10 +95,13 @@ function errorResponse(code: ProxyErrorCode, detail: string, status: number): Re
 export async function proxyBackendJson(
   path: string,
   options?: {
+    method?: "GET" | "POST" | "DELETE";
+    body?: string;
     search?: string;
     validate?: (payload: unknown) => boolean;
   },
 ): Promise<Response> {
+  const method = options?.method ?? "GET";
   let origin: URL;
   try {
     origin = resolveBackendOrigin();
@@ -121,12 +124,16 @@ export async function proxyBackendJson(
   if (apiKey) {
     headers.Authorization = `Bearer ${apiKey}`;
   }
+  if (options?.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
 
   let upstream: Response;
   try {
     upstream = await fetch(target.href, {
-      method: "GET",
+      method,
       headers,
+      body: options?.body,
       cache: "no-store",
       redirect: "error",
       signal: AbortSignal.timeout(resolveTimeoutMs()),
@@ -135,7 +142,7 @@ export async function proxyBackendJson(
     const isTimeout =
       err instanceof Error &&
       (err.name === "TimeoutError" || err.name === "AbortError");
-    console.error(`[backend-proxy] GET ${path} failed (${isTimeout ? "TIMEOUT" : "UNREACHABLE"})`);
+    console.error(`[backend-proxy] ${method} ${path} failed (${isTimeout ? "TIMEOUT" : "UNREACHABLE"})`);
     return errorResponse(
       isTimeout ? "TIMEOUT" : "UPSTREAM_UNREACHABLE",
       isTimeout ? "Backend request timed out." : "Backend service is unreachable.",

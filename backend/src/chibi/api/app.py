@@ -1,35 +1,42 @@
-"""FastAPI application factory for CHIBI Manual Trading Terminal (Step 1 Foundation).
+"""FastAPI application factory for CHIBI Manual Trading Terminal (Step 2 Discovery).
 
-Exposes ONLY application and provider health endpoints with optional Bearer token
-authentication and CORS. Contains zero trading endpoints, zero discovery pipelines,
-and zero autonomous background workers.
+Exposes health, provider status, read-only token discovery, search, details, OHLCV,
+watchlist, and forward outcome observation endpoints.
+Contains zero trading endpoints, zero wallet signing, and zero autonomous execution workers.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hmac
+import logging
 import time
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Optional
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from chibi import __version__
+from chibi.api.discovery import build_discovery_router
 from chibi.clients.birdeye import BirdeyeClient
 from chibi.clients.geckoterminal import GeckoTerminalClient
 from chibi.clients.helius import HeliusClient
 from chibi.clients.jupiter import JupiterClient
 from chibi.config import TerminalConfig, load_config
+from chibi.discovery.pipeline import DiscoveryPipeline
+from chibi.discovery.provider_health import ProviderHealthTracker
 from chibi.domain.models import (
     DatabaseHealth,
     ProvidersHealthResponse,
-    ProviderStatus,
     SystemHealthResponse,
 )
 from chibi.storage.database import TerminalDatabase
 from chibi.storage.memory_guard import get_process_rss_mb
+
+logger = logging.getLogger("chibi.api.app")
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testclient"})
 
 
 def create_app(
@@ -41,8 +48,9 @@ def create_app(
     gecko: Optional[GeckoTerminalClient] = None,
     helius: Optional[HeliusClient] = None,
     jupiter: Optional[JupiterClient] = None,
+    enable_background_workers: Optional[bool] = None,
 ) -> FastAPI:
-    """Construct the clean Step 1 FastAPI application."""
+    """Construct the Step 2 FastAPI application (read-only discovery & intelligence)."""
     cfg = config or load_config()
     owns_db = db is None
     database = db or TerminalDatabase(
@@ -57,28 +65,86 @@ def create_app(
     gecko_client = gecko or GeckoTerminalClient(cfg)
     helius_client = helius or HeliusClient(cfg)
     jupiter_client = jupiter or JupiterClient(cfg)
-    started_at = time.monotonic()
+    health_tracker = ProviderHealthTracker()
 
-    @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    pipeline = DiscoveryPipeline(
+        config=cfg,
+        db=database,
+        birdeye=birdeye_client,
+        gecko=gecko_client,
+        helius=helius_client,
+        jupiter=jupiter_client,
+        health_tracker=health_tracker,
+    )
+    started_at = time.monotonic()
+    run_workers = cfg.DISCOVERY_ENABLED if enable_background_workers is None else bool(enable_background_workers)
+
+    def get_http_client() -> httpx.AsyncClient:
         if shared_http["client"] is None or shared_http["client"].is_closed:
             shared_http["client"] = httpx.AsyncClient(
                 follow_redirects=True,
                 timeout=15.0,
                 limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
             )
+        return shared_http["client"]
+
+    async def _discovery_loop() -> None:
+        pipeline.set_worker_running(True)
+        try:
+            while True:
+                try:
+                    await pipeline.run_discovery_cycle(get_http_client())
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Discovery worker tick error: %s", exc)
+                await asyncio.sleep(cfg.DISCOVERY_POLL_SECONDS)
+        finally:
+            pipeline.set_worker_running(False)
+
+    async def _outcome_loop() -> None:
+        while True:
+            try:
+                await pipeline.outcomes.poll_once(cfg, get_http_client())
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Outcome observer tick error: %s", exc)
+            await asyncio.sleep(cfg.OUTCOME_POLL_SECONDS)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        get_http_client()
+        bg_tasks: list[asyncio.Task[None]] = []
+        if run_workers:
+            bg_tasks.append(asyncio.create_task(_discovery_loop(), name="chibi-discovery-worker"))
+            bg_tasks.append(asyncio.create_task(_outcome_loop(), name="chibi-outcome-observer"))
         try:
             yield
         finally:
+            for t in bg_tasks:
+                t.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
             if owns_http and shared_http["client"] is not None and not shared_http["client"].is_closed:
                 await shared_http["client"].aclose()
             if owns_db:
                 database.close()
 
-    def verify_api_auth(authorization: Optional[str] = Header(default=None)) -> None:
+    def verify_api_auth(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+    ) -> None:
         expected = cfg.TERMINAL_API_KEY.strip()
         if not expected:
-            return
+            # Unauthenticated dev access strictly restricted to trusted local hosts
+            client_host = (request.client.host if request.client else "").strip().lower()
+            if cfg.TERMINAL_HOST.strip().lower() in _LOCAL_HOSTS and client_host in _LOCAL_HOSTS:
+                return
+            raise HTTPException(
+                status_code=401,
+                detail="TERMINAL_API_KEY is required for non-local access",
+            )
         provided = (authorization or "").strip()
         if provided.lower().startswith("bearer "):
             token = provided[7:].strip()
@@ -90,14 +156,14 @@ def create_app(
     app = FastAPI(
         title="CHIBI Manual Trading Terminal API",
         version=__version__,
-        description="Step 1 clean application foundation (read-only health & market data provider readiness).",
+        description="Step 2 Discovery & Market Intelligence (read-only; zero trading authority).",
         lifespan=lifespan,
     )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins_list(),
         allow_credentials=False,
-        allow_methods=["GET", "OPTIONS"],
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "Accept"],
     )
 
@@ -108,6 +174,8 @@ def create_app(
     app.state.gecko = gecko_client
     app.state.helius = helius_client
     app.state.jupiter = jupiter_client
+    app.state.health_tracker = health_tracker
+    app.state.pipeline = pipeline
 
     @app.get("/health", response_model=SystemHealthResponse)
     def health() -> SystemHealthResponse:
@@ -115,10 +183,12 @@ def create_app(
         return SystemHealthResponse(
             status="ok" if db_health.status == "ok" else "degraded",
             version=__version__,
+            phase="step-2-discovery",
             uptime_seconds=round(time.monotonic() - started_at, 1),
             auth_enabled=bool(cfg.TERMINAL_API_KEY.strip()),
             trading_authority=False,
             autonomous_workers=0,
+            discovery_worker_active=pipeline.get_status().running,
             rss_mb=get_process_rss_mb(),
             database=db_health,
         )
@@ -134,26 +204,29 @@ def create_app(
         gecko_snap = gecko_client.get_telemetry_snapshot()
         jupiter_snap = jupiter_client.get_telemetry_snapshot()
 
+        birdeye_budget_exhausted = bool(birdeye_snap.get("budget_hard_stopped", False))
+
         providers = [
-            ProviderStatus(
+            health_tracker.build_status(
                 name="birdeye",
                 configured=birdeye_client.is_configured,
                 requires_api_key=True,
                 base_url=cfg.BIRDEYE_BASE_URL,
                 backoff_active=birdeye_client.is_backoff_active(),
+                budget_exhausted=birdeye_budget_exhausted,
                 capabilities=["ohlcv_v3", "pair_trades", "token_overview", "token_holders", "new_listings"],
                 telemetry=birdeye_snap,
             ),
-            ProviderStatus(
+            health_tracker.build_status(
                 name="dexscreener",
                 configured=bool(cfg.DEXSCREENER_BASE_URL.strip()),
                 requires_api_key=False,
                 base_url=cfg.DEXSCREENER_BASE_URL,
                 backoff_active=False,
-                capabilities=["token_pairs", "pair_lookup", "boosts_profiles"],
+                capabilities=["token_pairs", "pair_lookup", "boosts_profiles", "search"],
                 telemetry={},
             ),
-            ProviderStatus(
+            health_tracker.build_status(
                 name="geckoterminal",
                 configured=bool(cfg.GECKOTERMINAL_BASE_URL.strip()),
                 requires_api_key=False,
@@ -162,7 +235,7 @@ def create_app(
                 capabilities=["ohlcv", "trending_pools", "new_pools"],
                 telemetry=gecko_snap,
             ),
-            ProviderStatus(
+            health_tracker.build_status(
                 name="helius",
                 configured=bool(cfg.HELIUS_API_KEY.strip()),
                 requires_api_key=True,
@@ -171,7 +244,7 @@ def create_app(
                 capabilities=["pool_swaps_read", "swap_parser"],
                 telemetry={"cached_roster_size": len(helius_client.get_cached_roster_fast())},
             ),
-            ProviderStatus(
+            health_tracker.build_status(
                 name="jupiter",
                 configured=bool(cfg.JUPITER_API_KEY.strip()),
                 requires_api_key=True,
@@ -182,7 +255,7 @@ def create_app(
                 capabilities=["token_v2_metadata", "price_v3", "shield", "read_only_quotes"],
                 telemetry=jupiter_snap,
             ),
-            ProviderStatus(
+            health_tracker.build_status(
                 name="rugcheck",
                 configured=bool(cfg.RUGCHECK_BASE_URL.strip()),
                 requires_api_key=False,
@@ -201,5 +274,14 @@ def create_app(
             database=db_health,
             providers=providers,
         )
+
+    app.include_router(
+        build_discovery_router(
+            db=database,
+            pipeline=pipeline,
+            get_http_client=get_http_client,
+        ),
+        dependencies=[Depends(verify_api_auth)],
+    )
 
     return app
