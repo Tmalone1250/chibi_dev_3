@@ -3,15 +3,18 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Lock,
   RefreshCw,
   Search,
-  ShieldCheck,
   Sparkles,
   Star,
   TrendingUp,
   Clock,
   BarChart3,
+  Unlock,
+  Wallet,
 } from "lucide-react";
+import { PortfolioPanel } from "@/components/PortfolioPanel";
 import { TokenDetailPanel } from "@/components/TokenDetailPanel";
 import type {
   DiscoveryListResponse,
@@ -22,8 +25,14 @@ import type {
   SystemHealthResponse,
   WatchlistItem,
 } from "@/lib/discovery-types";
+import type {
+  PaperTradeRecord,
+  PortfolioResponse,
+  PriceAlertRecord,
+  ProtectionPresetRecord,
+} from "@/lib/trading-types";
 
-type TabId = "recommended" | "trending" | "new" | "watchlist" | "outcomes";
+type TabId = "recommended" | "trending" | "new" | "portfolio" | "watchlist" | "outcomes";
 
 function fmtUsd(v: number | null | undefined): string {
   if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return "—";
@@ -66,6 +75,16 @@ export function TerminalShell() {
   const [watchlist, setWatchlist] = useState<WatchlistItem[]>([]);
   const [outcomes, setOutcomes] = useState<RecommendationOutcomeItem[]>([]);
 
+  // Step 3 Paper Trading & Operator Session State
+  const [authConfigured, setAuthConfigured] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [showUnlock, setShowUnlock] = useState(false);
+  const [passphrase, setPassphrase] = useState("");
+  const [portfolio, setPortfolio] = useState<PortfolioResponse | null>(null);
+  const [trades, setTrades] = useState<PaperTradeRecord[]>([]);
+  const [presets, setPresets] = useState<ProtectionPresetRecord[]>([]);
+  const [alerts, setAlerts] = useState<PriceAlertRecord[]>([]);
+
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<RankedTokenItem[] | null>(null);
   const [searching, setSearching] = useState(false);
@@ -74,6 +93,31 @@ export function TerminalShell() {
   const [loading, setLoading] = useState(true);
   const [refreshingCycle, setRefreshingCycle] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const loadPaperData = useCallback(async () => {
+    const sRes = await fetch("/api/auth/session", { cache: "no-store" });
+    if (!sRes.ok) return;
+    const sJson = (await sRes.json()) as { configured: boolean; authenticated: boolean };
+    setAuthConfigured(sJson.configured);
+    setAuthenticated(sJson.authenticated);
+    if (!sJson.authenticated) {
+      setPortfolio(null);
+      setTrades([]);
+      setPresets([]);
+      setAlerts([]);
+      return;
+    }
+    const [pfRes, trRes, prRes, alRes] = await Promise.all([
+      fetch("/api/paper/portfolio", { cache: "no-store" }),
+      fetch("/api/paper/trades?limit=50", { cache: "no-store" }),
+      fetch("/api/paper/presets", { cache: "no-store" }),
+      fetch("/api/paper/alerts", { cache: "no-store" }),
+    ]);
+    if (pfRes.ok) setPortfolio((await pfRes.json()) as PortfolioResponse);
+    if (trRes.ok) setTrades((await trRes.json()) as PaperTradeRecord[]);
+    if (prRes.ok) setPresets((await prRes.json()) as ProtectionPresetRecord[]);
+    if (alRes.ok) setAlerts((await alRes.json()) as PriceAlertRecord[]);
+  }, []);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -96,6 +140,7 @@ export function TerminalShell() {
       if (newRes.ok) setNewlyDiscovered(((await newRes.json()) as DiscoveryListResponse).items);
       if (wlRes.ok) setWatchlist((await wlRes.json()) as WatchlistItem[]);
       if (outRes.ok) setOutcomes((await outRes.json()) as RecommendationOutcomeItem[]);
+      await loadPaperData();
 
       if (!hRes.ok) {
         const body = await hRes.json().catch(() => ({}));
@@ -106,7 +151,30 @@ export function TerminalShell() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadPaperData]);
+
+  const handleUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    const res = await fetch("/api/auth/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: passphrase }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      setError(body.detail || "Invalid operator token.");
+      return;
+    }
+    setPassphrase("");
+    setShowUnlock(false);
+    await loadPaperData();
+  };
+
+  const handleLock = async () => {
+    await fetch("/api/auth/session", { method: "DELETE" });
+    await loadPaperData();
+  };
 
   useEffect(() => {
     void loadAll();
@@ -205,16 +273,39 @@ export function TerminalShell() {
                 CHIBI Manual Trading Terminal
               </h1>
               <p className="text-xs text-slate-400">
-                Step 2 &middot; Token Discovery &amp; Market Intelligence
+                Step 3 &middot; Manual Paper Trading &amp; Position Protection
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
-              <ShieldCheck className="h-3.5 w-3.5" />
-              No Trading Authority
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-semibold text-amber-200">
+              PAPER TRADING ONLY · NO LIVE AUTHORITY
             </span>
+            {authenticated && portfolio && (
+              <span className="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs font-medium text-emerald-300">
+                {portfolio.account.sol_balance.toFixed(4)} Paper SOL
+              </span>
+            )}
+            {authenticated ? (
+              <button
+                type="button"
+                onClick={() => void handleLock()}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+              >
+                <Unlock className="h-3.5 w-3.5 text-emerald-400" />
+                Lock Session
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowUnlock((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                {authConfigured ? "Unlock Paper Trading" : "Operator Token Unset"}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void handleRunCycle()}
@@ -226,6 +317,26 @@ export function TerminalShell() {
             </button>
           </div>
         </div>
+        {showUnlock && !authenticated && (
+          <form
+            onSubmit={(e) => void handleUnlock(e)}
+            className="mx-auto flex max-w-7xl items-center justify-end gap-2 border-t border-slate-800/80 px-5 py-2.5 text-xs"
+          >
+            <input
+              type="password"
+              value={passphrase}
+              onChange={(e) => setPassphrase(e.target.value)}
+              placeholder="Enter TERMINAL_OPERATOR_TOKEN..."
+              className="w-64 rounded border border-slate-700 bg-[#0b1222] px-2.5 py-1 text-slate-100"
+            />
+            <button
+              type="submit"
+              className="rounded border border-emerald-500/40 bg-emerald-500/20 px-3 py-1 font-medium text-emerald-200 hover:bg-emerald-500/30"
+            >
+              Unlock
+            </button>
+          </form>
+        )}
       </header>
 
       <main className="mx-auto max-w-7xl space-y-5 px-5 py-6">
@@ -267,6 +378,7 @@ export function TerminalShell() {
                 { id: "recommended", label: `Recommended (${recommended.length})`, icon: Sparkles },
                 { id: "trending", label: `Trending (${trending.length})`, icon: TrendingUp },
                 { id: "new", label: `Newly Discovered (${newlyDiscovered.length})`, icon: Clock },
+                { id: "portfolio", label: `Paper Portfolio (${portfolio?.open_positions.length ?? 0})`, icon: Wallet },
                 { id: "watchlist", label: `Watchlist (${watchlist.length})`, icon: Star },
                 { id: "outcomes", label: `Outcomes (${outcomes.length})`, icon: BarChart3 },
               ] as const
@@ -330,7 +442,23 @@ export function TerminalShell() {
         {/* Main Content Grid */}
         <div className={`grid gap-5 ${selectedToken ? "lg:grid-cols-12" : "grid-cols-1"}`}>
           <div className={selectedToken ? "lg:col-span-7" : "col-span-1"}>
-            {tab === "watchlist" && searchResults === null ? (
+            {tab === "portfolio" && searchResults === null ? (
+              <PortfolioPanel
+                authenticated={authenticated}
+                portfolio={portfolio}
+                trades={trades}
+                presets={presets}
+                alerts={alerts}
+                onRefresh={loadAll}
+                onSelectMint={(mint) => {
+                  const found =
+                    recommended.find((x) => x.mint === mint) ||
+                    trending.find((x) => x.mint === mint) ||
+                    newlyDiscovered.find((x) => x.mint === mint);
+                  if (found) setSelectedToken(found);
+                }}
+              />
+            ) : tab === "watchlist" && searchResults === null ? (
               <div className="rounded-xl border border-slate-800 bg-[#0b1222] overflow-hidden">
                 <div className="border-b border-slate-800 px-4 py-3 text-xs font-semibold text-slate-200">
                   Persistent Watchlist
@@ -630,6 +758,10 @@ export function TerminalShell() {
               <TokenDetailPanel
                 mint={selectedToken.mint}
                 initialToken={selectedToken}
+                authenticated={authenticated}
+                openPosition={portfolio?.open_positions.find((p) => p.mint === selectedToken.mint) ?? null}
+                presets={presets}
+                onTradeSettled={loadAll}
                 onClose={() => setSelectedToken(null)}
                 onToggleWatchlist={handleToggleWatchlist}
               />

@@ -382,6 +382,20 @@ class DiscoveryPipeline:
                     if item.price_usd <= 0 or item.rank_score < 20.0:
                         continue
                     rec_id = f"rec-{uuid.uuid4().hex[:12]}"
+                    published_iso = _utc_now_iso()
+                    outcome_id, enroll_status = self._outcomes.record_recommendation(
+                        recommendation_id=rec_id,
+                        mint=item.mint,
+                        symbol=item.symbol,
+                        pair_address=item.pair_address,
+                        rank_score=item.rank_score,
+                        market_state=item.market_state,
+                        baseline_price_usd=item.price_usd,
+                        baseline_mc_usd=item.market_cap_usd,
+                        baseline_liq_usd=item.liquidity_usd,
+                        recommended_at=published_iso,
+                        now_ts=time.time(),
+                    )
                     self._db.insert_recommendation(
                         {
                             "id": rec_id,
@@ -401,21 +415,12 @@ class DiscoveryPipeline:
                             "risk_warnings": item.risk_warnings,
                             "missing_data": item.missing_data,
                             "safety_status": item.safety_status,
-                            "recommended_at": now_iso,
+                            "cycle_at": now_iso,
+                            "published_at": published_iso,
+                            "recommended_at": published_iso,
+                            "outcome_enrollment_status": enroll_status,
+                            "outcome_id": outcome_id,
                         }
-                    )
-                    self._outcomes.record_recommendation(
-                        recommendation_id=rec_id,
-                        mint=item.mint,
-                        symbol=item.symbol,
-                        pair_address=item.pair_address,
-                        rank_score=item.rank_score,
-                        market_state=item.market_state,
-                        baseline_price_usd=item.price_usd,
-                        baseline_mc_usd=item.market_cap_usd,
-                        baseline_liq_usd=item.liquidity_usd,
-                        recommended_at=now_iso,
-                        now_ts=now_ts,
                     )
                     persisted_recs += 1
 
@@ -440,16 +445,27 @@ class DiscoveryPipeline:
 
     def _hydrate_item(self, row: dict[str, Any], watchlist_mints: set[str], now_ts: float) -> RankedTokenItem:
         age = _parse_iso_age(str(row.get("observed_at") or ""), now_ts)
-        is_stale = bool(age is not None and age > self._config.DISCOVERY_STALE_SECONDS)
         missing = list(row.get("missing_data") or [])
         warnings = list(row.get("risk_warnings") or [])
-        if is_stale and "observation_stale" not in missing:
-            missing.append("observation_stale")
-        if is_stale and not any("stale" in w.lower() for w in warnings):
-            warnings.append(f"Observation is stale ({int(age or 0)}s old).")
+        if age is None:
+            freshness_status = "UNKNOWN"
+            is_stale = False
+            if "observation_freshness_unknown" not in missing:
+                missing.append("observation_freshness_unknown")
+        elif age > self._config.DISCOVERY_STALE_SECONDS:
+            freshness_status = "STALE"
+            is_stale = True
+            if "observation_stale" not in missing:
+                missing.append("observation_stale")
+            if not any("stale" in w.lower() for w in warnings):
+                warnings.append(f"Observation is stale ({int(age)}s old).")
+        else:
+            freshness_status = "FRESH"
+            is_stale = False
 
         payload = dict(row)
         payload["data_age_seconds"] = age
+        payload["freshness_status"] = freshness_status
         payload["is_stale"] = is_stale
         payload["missing_data"] = missing
         payload["risk_warnings"] = warnings
@@ -461,7 +477,10 @@ class DiscoveryPipeline:
         wl = self._db.get_watchlist_mints()
         rows = self._db.list_token_observations(limit=250)
         items = [self._hydrate_item(r, wl, now_ts) for r in rows]
-        items.sort(key=lambda x: (not x.is_stale, x.rank_score, x.volume_5m_usd), reverse=True)
+        items.sort(
+            key=lambda x: (x.freshness_status == "FRESH", not x.is_stale, x.rank_score, x.volume_5m_usd),
+            reverse=True,
+        )
         return items[:limit]
 
     def get_trending(self, *, limit: int = 25) -> list[RankedTokenItem]:

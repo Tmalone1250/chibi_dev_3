@@ -192,11 +192,20 @@ def rank_candidate(
         missing_data.append("price_missing")
 
     data_age_seconds = _parse_iso_age_seconds(cand.observed_at, now)
-    is_stale = bool(data_age_seconds is not None and data_age_seconds > stale_threshold_seconds)
-    if is_stale:
+    if data_age_seconds is None:
+        freshness_status = "UNKNOWN"
+        is_stale = False
+        missing_data.append("observation_freshness_unknown")
+        risk_adjustment_pts -= 3.0
+    elif data_age_seconds > stale_threshold_seconds:
+        freshness_status = "STALE"
+        is_stale = True
         missing_data.append("observation_stale")
-        risk_warnings.append(f"Observation is stale ({int(data_age_seconds or 0)}s old).")
+        risk_warnings.append(f"Observation is stale ({int(data_age_seconds)}s old).")
         risk_adjustment_pts -= 5.0
+    else:
+        freshness_status = "FRESH"
+        is_stale = False
 
     raw_total = (
         market_state_pts
@@ -267,6 +276,7 @@ def rank_candidate(
         is_new_discovery=cand.is_new_discovery,
         observed_at=cand.observed_at,
         data_age_seconds=data_age_seconds,
+        freshness_status=freshness_status,  # type: ignore[arg-type]
         is_stale=is_stale,
         rank_score=rank_score,
         score_breakdown=breakdown,

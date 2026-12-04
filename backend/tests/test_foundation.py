@@ -51,7 +51,7 @@ def test_isolated_duckdb_initialization_and_health(tmp_path: Path) -> None:
     try:
         assert db_file.exists()
         assert db.get_schema_version() == SCHEMA_VERSION
-        assert db.get_metadata("foundation_phase") == "step-2-discovery"
+        assert db.get_metadata("foundation_phase") == "step-3-paper-trading"
 
         db.set_metadata("smoke_key", "ok")
         assert db.get_metadata("smoke_key") == "ok"
@@ -176,8 +176,8 @@ def test_no_trading_or_autonomous_routes_exist(tmp_path: Path) -> None:
     app = create_app(config=cfg, enable_background_workers=False)
     try:
         api_paths = set(app.openapi()["paths"].keys())
-        # Every route must be strictly health, discovery, token info, watchlist, or outcome observation
-        forbidden_keywords = ("order", "trade", "swap", "execute", "sign", "wallet", "position", "protection", "webhook", "telegram")
+        # Zero live signing, wallet key, autonomous execution, webhook, or telegram routes
+        forbidden_keywords = ("sign", "wallet", "live", "webhook", "telegram", "autonomous", "langgraph")
         for path in api_paths:
             low = path.lower()
             assert not any(k in low for k in forbidden_keywords), f"Forbidden route detected: {path}"

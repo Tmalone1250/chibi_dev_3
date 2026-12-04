@@ -175,8 +175,9 @@ def summarize_birdeye_trades(items: list[dict[str, Any]], *, now_ts: Optional[fl
 class BirdeyeClient:
     """Async Birdeye Data Services client with CU ceiling, RPS limiter, dedup, caching, and optional WS."""
 
-    def __init__(self, config: TerminalConfig) -> None:
+    def __init__(self, config: TerminalConfig, *, budget_store: Any = None) -> None:
         self._config = config
+        self._budget_store = budget_store
         self._lock: Optional[asyncio.Lock] = None
         self._lock_loop_id: Optional[int] = None
         self._sem: Optional[asyncio.Semaphore] = None
@@ -210,9 +211,11 @@ class BirdeyeClient:
         self._account_usage_total: Optional[int] = None
         self._account_remaining_total: Optional[int] = None
         self._account_end_time: Optional[int] = None
+        self._provider_confirmed_at: Optional[str] = None
         self._last_credits_sync_at: float = 0.0
         self._last_ok_at: Optional[float] = None
         self._last_error: Optional[str] = None
+        self._load_persisted_budget()
 
         # Background enrichment queue
         self._enrichment_queue: dict[str, dict[str, Any]] = {}
@@ -303,6 +306,46 @@ class BirdeyeClient:
                 return False
         return True
 
+    def _load_persisted_budget(self) -> None:
+        """Hydrate persisted monthly/daily CU usage across restarts."""
+        if self._budget_store is None or not hasattr(self._budget_store, "load_provider_budget"):
+            return
+        try:
+            saved = self._budget_store.load_provider_budget("birdeye")
+            if not saved:
+                return
+            if saved.get("month_key") == self._cu_month:
+                self._cu_used_month = max(0, int(saved.get("local_cu_month") or 0))
+            if saved.get("day_key") == self._cu_day:
+                self._cu_used_day = max(0, int(saved.get("local_cu_day") or 0))
+            if saved.get("provider_confirmed_usage") is not None:
+                self._account_usage_total = int(saved["provider_confirmed_usage"])
+            if saved.get("provider_confirmed_remaining") is not None:
+                self._account_remaining_total = int(saved["provider_confirmed_remaining"])
+            if saved.get("provider_confirmed_at"):
+                self._provider_confirmed_at = str(saved["provider_confirmed_at"])
+            if self._cu_used_month >= self._cu_ceiling():
+                self._cu_hard_stopped = True
+        except Exception as exc:
+            logger.debug("Failed loading persisted Birdeye CU budget: %s", exc)
+
+    def _persist_budget(self) -> None:
+        if self._budget_store is None or not hasattr(self._budget_store, "save_provider_budget"):
+            return
+        try:
+            self._budget_store.save_provider_budget(
+                provider="birdeye",
+                month_key=self._cu_month,
+                day_key=self._cu_day,
+                local_cu_month=self._cu_used_month,
+                local_cu_day=self._cu_used_day,
+                provider_confirmed_usage=self._account_usage_total,
+                provider_confirmed_remaining=self._account_remaining_total,
+                provider_confirmed_at=self._provider_confirmed_at,
+            )
+        except Exception as exc:
+            logger.debug("Failed persisting Birdeye CU budget: %s", exc)
+
     def _record_cu(self, endpoint_key: str) -> None:
         self._roll_month_if_needed()
         cost = CU_COSTS.get(endpoint_key, 20)
@@ -312,6 +355,7 @@ class BirdeyeClient:
         self._cu_by_endpoint[endpoint_key] = self._cu_by_endpoint.get(endpoint_key, 0) + cost
         if self._cu_used_month >= self._cu_ceiling():
             self._cu_hard_stopped = True
+        self._persist_budget()
 
     def is_backoff_active(self, now_ts: Optional[float] = None) -> bool:
         now = time.time() if now_ts is None else now_ts
@@ -769,12 +813,16 @@ class BirdeyeClient:
                 self._account_remaining_total = int(rem["total"])
             if d.get("end_time") is not None:
                 self._account_end_time = int(d["end_time"])
+            if usage.get("total") is not None or rem.get("total") is not None:
+                self._provider_confirmed_at = datetime.now(timezone.utc).isoformat()
+                self._persist_budget()
 
     def get_telemetry_snapshot(self, *, now_ts: Optional[float] = None) -> dict[str, Any]:
         now = time.time() if now_ts is None else now_ts
         self._roll_month_if_needed()
         budget = max(1, int(self._config.BIRDEYE_MONTHLY_CU_BUDGET))
-        used_eff = self._account_usage_total if self._account_usage_total is not None else self._cu_used_month
+        confirmed = self._account_usage_total is not None
+        used_eff = self._account_usage_total if confirmed else self._cu_used_month
         rem = max(0.0, self._backoff_until - now)
         ws_status = self._ws_status if self._config.BIRDEYE_WS_ENABLED else "disabled_by_config"
         return {
@@ -789,6 +837,12 @@ class BirdeyeClient:
             "backoff_remaining_seconds": round(rem, 1),
             "cu_month": self._cu_month,
             "cu_used_month": used_eff,
+            "local_estimated_cu_month": self._cu_used_month,
+            "local_estimated_cu_day": self._cu_used_day,
+            "provider_confirmed_usage": self._account_usage_total,
+            "provider_confirmed_remaining": self._account_remaining_total,
+            "provider_confirmed_at": self._provider_confirmed_at,
+            "usage_source": "provider_confirmed" if confirmed else "local_estimate",
             "cu_used_day": self._cu_used_day,
             "cu_daily_cap": self._daily_cu_cap(),
             "cu_minute_cap": round(self._minute_cu_cap(), 1),
@@ -796,6 +850,7 @@ class BirdeyeClient:
             "cu_monthly_budget": int(self._config.BIRDEYE_MONTHLY_CU_BUDGET),
             "cu_budget_pct": round((used_eff / budget) * 100.0, 3),
             "cu_hard_stopped": self._cu_hard_stopped,
+            "budget_hard_stopped": self._cu_hard_stopped,
             "cu_by_endpoint": dict(self._cu_by_endpoint),
             "enrichment_queue_depth": len(self._enrichment_queue),
             "ws_enabled": bool(self._config.BIRDEYE_WS_ENABLED),

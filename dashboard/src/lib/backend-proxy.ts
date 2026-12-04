@@ -95,9 +95,10 @@ function errorResponse(code: ProxyErrorCode, detail: string, status: number): Re
 export async function proxyBackendJson(
   path: string,
   options?: {
-    method?: "GET" | "POST" | "DELETE";
+    method?: "GET" | "POST" | "PUT" | "DELETE";
     body?: string;
     search?: string;
+    extraHeaders?: Record<string, string>;
     validate?: (payload: unknown) => boolean;
   },
 ): Promise<Response> {
@@ -123,6 +124,9 @@ export async function proxyBackendJson(
   const apiKey = (process.env.BACKEND_API_KEY || "").trim();
   if (apiKey) {
     headers.Authorization = `Bearer ${apiKey}`;
+  }
+  if (options?.extraHeaders) {
+    Object.assign(headers, options.extraHeaders);
   }
   if (options?.body !== undefined) {
     headers["Content-Type"] = "application/json";

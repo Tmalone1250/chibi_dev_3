@@ -62,7 +62,21 @@ class TerminalConfig(BaseSettings):
     TERMINAL_HOST: str = "127.0.0.1"
     TERMINAL_PORT: int = Field(default=8002, ge=1, le=65535)
     TERMINAL_API_KEY: str = ""
+    TERMINAL_OPERATOR_TOKEN: str = ""
     CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
+
+    # --- Paper Trading & Protection Policies (Paper-Only; No Live Trading) ---
+    PAPER_INITIAL_SOL: float = Field(default=3.0, gt=0.0, le=10_000.0)
+    PAPER_QUOTE_TTL_SECONDS: float = Field(default=30.0, ge=5.0, le=120.0)
+    PAPER_DEFAULT_MAX_SLIPPAGE_BPS: int = Field(default=300, ge=10, le=5000)
+    PAPER_DEFAULT_MAX_PRICE_IMPACT_PCT: float = Field(default=5.0, ge=0.1, le=50.0)
+    PAPER_MAX_QUOTE_DRIFT_PCT: float = Field(default=3.0, ge=0.1, le=25.0)
+    PAPER_ESTIMATED_NETWORK_FEE_LAMPORTS: int = Field(default=5_000, ge=0, le=5_000_000)
+    PROTECTION_MONITOR_ENABLED: bool = True
+    PROTECTION_POLL_SECONDS: float = Field(default=10.0, ge=2.0, le=120.0)
+    PROTECTION_MAX_MARKET_DATA_AGE_SECONDS: float = Field(default=60.0, ge=5.0, le=300.0)
+    PROTECTION_LOW_LIQUIDITY_WARN_USD: float = Field(default=10_000.0, ge=0.0)
+    PROTECTION_PRICE_GAP_WARN_PCT: float = Field(default=15.0, ge=1.0)
 
     # --- Isolated Terminal DuckDB Storage ---
     TERMINAL_DUCKDB_PATH: str = "data/chibi_terminal.duckdb"

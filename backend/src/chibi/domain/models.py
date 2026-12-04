@@ -121,6 +121,7 @@ class RankedTokenItem(BaseModel):
     is_new_discovery: bool = False
     observed_at: str = ""
     data_age_seconds: Optional[float] = None
+    freshness_status: Literal["FRESH", "STALE", "UNKNOWN"] = "UNKNOWN"
     is_stale: bool = False
 
     # Deterministic opportunity ranking (explicitly not a probability of profit)

@@ -3,11 +3,17 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, HelpCircle, Star, X } from "lucide-react";
 import { CandlestickChart } from "@/components/CandlestickChart";
+import { PaperTradePanel } from "@/components/PaperTradePanel";
 import type { RankedTokenItem, TokenDetailResponse } from "@/lib/discovery-types";
+import type { PaperPositionRecord, ProtectionPresetRecord } from "@/lib/trading-types";
 
 interface TokenDetailPanelProps {
   mint: string;
   initialToken?: RankedTokenItem | null;
+  authenticated: boolean;
+  openPosition?: PaperPositionRecord | null;
+  presets: ProtectionPresetRecord[];
+  onTradeSettled: () => Promise<void>;
   onClose: () => void;
   onToggleWatchlist: (token: RankedTokenItem) => Promise<void>;
 }
@@ -37,6 +43,10 @@ function fmtAge(sec: number | null | undefined): string {
 export function TokenDetailPanel({
   mint,
   initialToken,
+  authenticated,
+  openPosition,
+  presets,
+  onTradeSettled,
   onClose,
   onToggleWatchlist,
 }: TokenDetailPanelProps) {
@@ -138,6 +148,16 @@ export function TokenDetailPanel({
 
       {token && (
         <>
+          <PaperTradePanel
+            mint={token.mint}
+            symbol={token.symbol}
+            pairAddress={token.pair_address}
+            authenticated={authenticated}
+            openPosition={openPosition}
+            presets={presets}
+            onTradeSettled={onTradeSettled}
+          />
+
           <CandlestickChart mint={token.mint} pairAddress={token.pair_address} symbol={token.symbol} />
 
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">

@@ -20,6 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from chibi import __version__
 from chibi.api.discovery import build_discovery_router
+from chibi.api.trading import build_trading_router
 from chibi.clients.birdeye import BirdeyeClient
 from chibi.clients.geckoterminal import GeckoTerminalClient
 from chibi.clients.helius import HeliusClient
@@ -34,6 +35,9 @@ from chibi.domain.models import (
 )
 from chibi.storage.database import TerminalDatabase
 from chibi.storage.memory_guard import get_process_rss_mb
+from chibi.trading.protection import PositionProtectionMonitor
+from chibi.trading.repo import TradingRepository
+from chibi.trading.service import PaperTradingService
 
 logger = logging.getLogger("chibi.api.app")
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testclient"})
@@ -61,7 +65,7 @@ def create_app(
     owns_http = http_client is None
     shared_http: dict[str, Optional[httpx.AsyncClient]] = {"client": http_client}
 
-    birdeye_client = birdeye or BirdeyeClient(cfg)
+    birdeye_client = birdeye or BirdeyeClient(cfg, budget_store=database)
     gecko_client = gecko or GeckoTerminalClient(cfg)
     helius_client = helius or HeliusClient(cfg)
     jupiter_client = jupiter or JupiterClient(cfg)
@@ -75,6 +79,17 @@ def create_app(
         helius=helius_client,
         jupiter=jupiter_client,
         health_tracker=health_tracker,
+    )
+    trading_repo = TradingRepository(database, initial_sol=cfg.PAPER_INITIAL_SOL)
+    trading_service = PaperTradingService(
+        config=cfg,
+        repo=trading_repo,
+        jupiter=jupiter_client,
+        health_tracker=health_tracker,
+    )
+    protection_monitor = PositionProtectionMonitor(
+        config=cfg,
+        trading_service=trading_service,
     )
     started_at = time.monotonic()
     run_workers = cfg.DISCOVERY_ENABLED if enable_background_workers is None else bool(enable_background_workers)
@@ -112,6 +127,20 @@ def create_app(
                 logger.warning("Outcome observer tick error: %s", exc)
             await asyncio.sleep(cfg.OUTCOME_POLL_SECONDS)
 
+    async def _protection_loop() -> None:
+        protection_monitor.set_running(True)
+        try:
+            while True:
+                try:
+                    await protection_monitor.poll_once(get_http_client())
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Protection monitor tick error: %s", exc)
+                await asyncio.sleep(cfg.PROTECTION_POLL_SECONDS)
+        finally:
+            protection_monitor.set_running(False)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         get_http_client()
@@ -119,6 +148,8 @@ def create_app(
         if run_workers:
             bg_tasks.append(asyncio.create_task(_discovery_loop(), name="chibi-discovery-worker"))
             bg_tasks.append(asyncio.create_task(_outcome_loop(), name="chibi-outcome-observer"))
+            if cfg.PROTECTION_MONITOR_ENABLED:
+                bg_tasks.append(asyncio.create_task(_protection_loop(), name="chibi-protection-monitor"))
         try:
             yield
         finally:
@@ -153,21 +184,39 @@ def create_app(
         if not hmac.compare_digest(token, expected):
             raise HTTPException(status_code=401, detail="Invalid or missing terminal API key")
 
+    def verify_operator_user(
+        x_terminal_user_token: Optional[str] = Header(default=None, alias="X-Terminal-User-Token"),
+    ) -> str:
+        """Require explicit authenticated user authorization for paper trading & protection management."""
+        expected = cfg.TERMINAL_OPERATOR_TOKEN.strip()
+        if not expected:
+            raise HTTPException(
+                status_code=503,
+                detail="TERMINAL_OPERATOR_TOKEN is not configured; paper trading routes are locked.",
+            )
+        provided = (x_terminal_user_token or "").strip()
+        if not provided or not hmac.compare_digest(provided, expected):
+            raise HTTPException(
+                status_code=401,
+                detail="Authenticated operator user session required for trading and protection actions.",
+            )
+        return "operator"
+
     app = FastAPI(
         title="CHIBI Manual Trading Terminal API",
         version=__version__,
-        description="Step 2 Discovery & Market Intelligence (read-only; zero trading authority).",
+        description="Step 3 Paper Trading, Portfolio Accounting & User-Configured Position Protection (paper-only; zero live authority).",
         lifespan=lifespan,
     )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins_list(),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "Accept"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "X-Terminal-User-Token", "Content-Type", "Accept"],
     )
 
-    # Expose initialized read-only dependencies on app.state for inspection & tests
+    # Expose initialized dependencies on app.state for inspection & tests
     app.state.config = cfg
     app.state.db = database
     app.state.birdeye = birdeye_client
@@ -176,6 +225,9 @@ def create_app(
     app.state.jupiter = jupiter_client
     app.state.health_tracker = health_tracker
     app.state.pipeline = pipeline
+    app.state.trading_repo = trading_repo
+    app.state.trading_service = trading_service
+    app.state.protection_monitor = protection_monitor
 
     @app.get("/health", response_model=SystemHealthResponse)
     def health() -> SystemHealthResponse:
@@ -183,7 +235,7 @@ def create_app(
         return SystemHealthResponse(
             status="ok" if db_health.status == "ok" else "degraded",
             version=__version__,
-            phase="step-2-discovery",
+            phase="step-3-paper-trading",
             uptime_seconds=round(time.monotonic() - started_at, 1),
             auth_enabled=bool(cfg.TERMINAL_API_KEY.strip()),
             trading_authority=False,
@@ -280,6 +332,14 @@ def create_app(
             db=database,
             pipeline=pipeline,
             get_http_client=get_http_client,
+        ),
+        dependencies=[Depends(verify_api_auth)],
+    )
+    app.include_router(
+        build_trading_router(
+            trading_service=trading_service,
+            get_http_client=get_http_client,
+            verify_operator_user=verify_operator_user,
         ),
         dependencies=[Depends(verify_api_auth)],
     )

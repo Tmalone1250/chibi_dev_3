@@ -20,7 +20,7 @@ from chibi.storage.memory_guard import configure_duckdb_connection
 
 logger = logging.getLogger("chibi.storage.database")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAX_OBSERVATION_ROWS = 500
 MAX_RECOMMENDATION_ROWS = 1000
 MAX_OUTCOME_ROWS = 1000
@@ -217,9 +217,232 @@ class TerminalDatabase:
                 """
             )
 
+            # Non-destructive v3 columns on recommendations
+            for col_sql in (
+                "ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS cycle_at VARCHAR",
+                "ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS published_at VARCHAR",
+                "ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS outcome_enrollment_status VARCHAR DEFAULT 'ENROLLED'",
+                "ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS outcome_id VARCHAR",
+            ):
+                self._conn.execute(col_sql)
+
+            # v3: Persistent provider CU budget usage
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS provider_budget_usage (
+                    provider VARCHAR PRIMARY KEY,
+                    month_key VARCHAR NOT NULL,
+                    day_key VARCHAR NOT NULL,
+                    local_cu_month BIGINT NOT NULL DEFAULT 0,
+                    local_cu_day BIGINT NOT NULL DEFAULT 0,
+                    provider_confirmed_usage BIGINT,
+                    provider_confirmed_remaining BIGINT,
+                    provider_confirmed_at VARCHAR,
+                    updated_at VARCHAR NOT NULL
+                )
+                """
+            )
+
+            # v3: Paper account (never reset on restart)
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS paper_accounts (
+                    account_id VARCHAR PRIMARY KEY,
+                    initial_sol_lamports BIGINT NOT NULL,
+                    sol_balance_lamports BIGINT NOT NULL,
+                    realized_pnl_lamports BIGINT NOT NULL DEFAULT 0,
+                    created_at VARCHAR NOT NULL,
+                    updated_at VARCHAR NOT NULL
+                )
+                """
+            )
+
+            # v3: Paper positions (atomic token & lamport accounting)
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS paper_positions (
+                    position_id VARCHAR PRIMARY KEY,
+                    account_id VARCHAR NOT NULL,
+                    mint VARCHAR NOT NULL,
+                    symbol VARCHAR NOT NULL,
+                    name VARCHAR NOT NULL DEFAULT '',
+                    pair_address VARCHAR NOT NULL DEFAULT '',
+                    dex_id VARCHAR NOT NULL DEFAULT '',
+                    pool_identity_status VARCHAR NOT NULL DEFAULT 'UNKNOWN',
+                    token_decimals INTEGER NOT NULL DEFAULT 6,
+                    status VARCHAR NOT NULL DEFAULT 'OPEN',
+                    initial_token_amount BIGINT NOT NULL,
+                    remaining_token_amount BIGINT NOT NULL,
+                    entry_price_usd DOUBLE,
+                    entry_price_sol DOUBLE,
+                    initial_cost_lamports BIGINT NOT NULL,
+                    remaining_cost_lamports BIGINT NOT NULL,
+                    accumulated_fees_lamports BIGINT NOT NULL DEFAULT 0,
+                    fee_status VARCHAR NOT NULL DEFAULT 'KNOWN',
+                    realized_pnl_lamports BIGINT NOT NULL DEFAULT 0,
+                    realized_proceeds_lamports BIGINT NOT NULL DEFAULT 0,
+                    last_valuation_price_usd DOUBLE,
+                    last_valuation_sol_lamports BIGINT,
+                    last_valuation_at VARCHAR,
+                    opened_at VARCHAR NOT NULL,
+                    closed_at VARCHAR,
+                    updated_at VARCHAR NOT NULL
+                )
+                """
+            )
+
+            # v3: Quotes & explicit trade authorizations
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS paper_quotes (
+                    quote_id VARCHAR PRIMARY KEY,
+                    account_id VARCHAR NOT NULL,
+                    user_id VARCHAR NOT NULL,
+                    side VARCHAR NOT NULL,
+                    mint VARCHAR NOT NULL,
+                    symbol VARCHAR NOT NULL DEFAULT '',
+                    pair_address VARCHAR NOT NULL DEFAULT '',
+                    position_id VARCHAR,
+                    input_mint VARCHAR NOT NULL,
+                    output_mint VARCHAR NOT NULL,
+                    input_amount_atomic BIGINT NOT NULL,
+                    expected_output_atomic BIGINT NOT NULL,
+                    token_decimals INTEGER NOT NULL DEFAULT 6,
+                    price_usd DOUBLE,
+                    estimated_fee_lamports BIGINT,
+                    fee_known BOOLEAN NOT NULL DEFAULT TRUE,
+                    slippage_bps INTEGER NOT NULL DEFAULT 300,
+                    price_impact_pct DOUBLE,
+                    quote_source VARCHAR NOT NULL DEFAULT 'jupiter',
+                    quote_payload_json VARCHAR,
+                    status VARCHAR NOT NULL DEFAULT 'PENDING',
+                    created_at VARCHAR NOT NULL,
+                    expires_at VARCHAR NOT NULL,
+                    consumed_at VARCHAR
+                )
+                """
+            )
+
+            # v3: Paper trade history
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS paper_trades (
+                    trade_id VARCHAR PRIMARY KEY,
+                    account_id VARCHAR NOT NULL,
+                    position_id VARCHAR NOT NULL,
+                    quote_id VARCHAR UNIQUE,
+                    mint VARCHAR NOT NULL,
+                    symbol VARCHAR NOT NULL DEFAULT '',
+                    pair_address VARCHAR NOT NULL DEFAULT '',
+                    side VARCHAR NOT NULL,
+                    execution_authority VARCHAR NOT NULL,
+                    authorized_by VARCHAR NOT NULL,
+                    protection_id VARCHAR,
+                    protection_config_version INTEGER,
+                    protection_rule_key VARCHAR,
+                    protection_target_id VARCHAR,
+                    sol_amount_lamports BIGINT NOT NULL,
+                    token_amount_atomic BIGINT NOT NULL,
+                    token_decimals INTEGER NOT NULL DEFAULT 6,
+                    execution_price_usd DOUBLE,
+                    fee_lamports BIGINT,
+                    fee_known BOOLEAN NOT NULL DEFAULT TRUE,
+                    slippage_bps INTEGER,
+                    price_impact_pct DOUBLE,
+                    realized_pnl_lamports BIGINT,
+                    status VARCHAR NOT NULL DEFAULT 'SETTLED',
+                    error_detail VARCHAR,
+                    created_at VARCHAR NOT NULL
+                )
+                """
+            )
+
+            # v3: User-authorized position protections
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS position_protections (
+                    protection_id VARCHAR PRIMARY KEY,
+                    position_id VARCHAR NOT NULL,
+                    mint VARCHAR NOT NULL,
+                    symbol VARCHAR NOT NULL DEFAULT '',
+                    pair_address VARCHAR NOT NULL DEFAULT '',
+                    authorized_by VARCHAR NOT NULL,
+                    config_version INTEGER NOT NULL DEFAULT 1,
+                    status VARCHAR NOT NULL DEFAULT 'ACTIVE',
+                    initial_quantity_atomic BIGINT NOT NULL,
+                    remaining_quantity_atomic BIGINT NOT NULL,
+                    peak_price_usd DOUBLE,
+                    peak_net_pnl_pct DOUBLE,
+                    config_json VARCHAR NOT NULL,
+                    state_json VARCHAR NOT NULL,
+                    warnings_json VARCHAR NOT NULL DEFAULT '[]',
+                    last_evaluated_at VARCHAR,
+                    last_error VARCHAR,
+                    created_at VARCHAR NOT NULL,
+                    updated_at VARCHAR NOT NULL
+                )
+                """
+            )
+
+            # v3: Atomic protection execution claims
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS protection_execution_claims (
+                    claim_id VARCHAR PRIMARY KEY,
+                    protection_id VARCHAR NOT NULL,
+                    position_id VARCHAR NOT NULL,
+                    config_version INTEGER NOT NULL,
+                    rule_key VARCHAR NOT NULL,
+                    target_id VARCHAR,
+                    claimed_quantity_atomic BIGINT NOT NULL,
+                    status VARCHAR NOT NULL DEFAULT 'CLAIMED',
+                    trade_id VARCHAR,
+                    error_detail VARCHAR,
+                    created_at VARCHAR NOT NULL,
+                    updated_at VARCHAR NOT NULL
+                )
+                """
+            )
+
+            # v3: Reusable protection presets (templates only; never auto-authorize)
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS protection_presets (
+                    preset_id VARCHAR PRIMARY KEY,
+                    name VARCHAR NOT NULL,
+                    description VARCHAR NOT NULL DEFAULT '',
+                    is_system_template BOOLEAN NOT NULL DEFAULT FALSE,
+                    config_json VARCHAR NOT NULL,
+                    created_at VARCHAR NOT NULL,
+                    updated_at VARCHAR NOT NULL
+                )
+                """
+            )
+
+            # v3: Non-executing price alerts
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS price_alerts (
+                    alert_id VARCHAR PRIMARY KEY,
+                    mint VARCHAR NOT NULL,
+                    symbol VARCHAR NOT NULL DEFAULT '',
+                    pair_address VARCHAR NOT NULL DEFAULT '',
+                    direction VARCHAR NOT NULL,
+                    target_price_usd DOUBLE NOT NULL,
+                    note VARCHAR NOT NULL DEFAULT '',
+                    status VARCHAR NOT NULL DEFAULT 'ACTIVE',
+                    triggered_price_usd DOUBLE,
+                    triggered_at VARCHAR,
+                    created_at VARCHAR NOT NULL,
+                    updated_at VARCHAR NOT NULL
+                )
+                """
+            )
+
             for ver, desc in (
                 (1, "Step 1 clean terminal foundation"),
                 (2, "Step 2 discovery observations, recommendations, watchlist, and outcome tracking"),
+                (3, "Step 3 paper trading, portfolio accounting, position protections, presets, alerts, and provider budget persistence"),
             ):
                 existing = self._conn.execute(
                     "SELECT version FROM schema_migrations WHERE version = ?",
@@ -234,7 +457,7 @@ class TerminalDatabase:
             self._conn.execute(
                 """
                 INSERT INTO terminal_metadata (key, value, updated_at)
-                VALUES ('foundation_phase', 'step-2-discovery', ?)
+                VALUES ('foundation_phase', 'step-3-paper-trading', ?)
                 ON CONFLICT (key) DO UPDATE SET
                     value = excluded.value,
                     updated_at = excluded.updated_at
@@ -435,9 +658,69 @@ class TerminalDatabase:
             cols = [d[0] for d in cur.description]
             return [self._row_to_observation(cols, r) for r in cur.fetchall()]
 
+    # --- Provider Budget Persistence ---
+
+    def load_provider_budget(self, provider: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT * FROM provider_budget_usage WHERE provider = ?",
+                [provider],
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            cols = [d[0] for d in cur.description]
+            return dict(zip(cols, row))
+
+    def save_provider_budget(
+        self,
+        *,
+        provider: str,
+        month_key: str,
+        day_key: str,
+        local_cu_month: int,
+        local_cu_day: int,
+        provider_confirmed_usage: Optional[int] = None,
+        provider_confirmed_remaining: Optional[int] = None,
+        provider_confirmed_at: Optional[str] = None,
+    ) -> None:
+        now_iso = _utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO provider_budget_usage (
+                    provider, month_key, day_key, local_cu_month, local_cu_day,
+                    provider_confirmed_usage, provider_confirmed_remaining, provider_confirmed_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (provider) DO UPDATE SET
+                    month_key = excluded.month_key,
+                    day_key = excluded.day_key,
+                    local_cu_month = excluded.local_cu_month,
+                    local_cu_day = excluded.local_cu_day,
+                    provider_confirmed_usage = COALESCE(excluded.provider_confirmed_usage, provider_budget_usage.provider_confirmed_usage),
+                    provider_confirmed_remaining = COALESCE(excluded.provider_confirmed_remaining, provider_budget_usage.provider_confirmed_remaining),
+                    provider_confirmed_at = COALESCE(excluded.provider_confirmed_at, provider_budget_usage.provider_confirmed_at),
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    provider,
+                    month_key,
+                    day_key,
+                    int(local_cu_month),
+                    int(local_cu_day),
+                    provider_confirmed_usage,
+                    provider_confirmed_remaining,
+                    provider_confirmed_at,
+                    now_iso,
+                ],
+            )
+
     # --- Persisted Recommendations ---
 
     def insert_recommendation(self, rec: dict[str, Any]) -> None:
+        now_iso = _utc_now_iso()
+        pub_iso = rec.get("published_at") or rec.get("recommended_at") or now_iso
+        cyc_iso = rec.get("cycle_at") or pub_iso
         with self._lock:
             self._conn.execute(
                 """
@@ -445,8 +728,9 @@ class TerminalDatabase:
                     id, mint, symbol, name, pair_address, discovery_source,
                     rank_score, market_state, price_usd, market_cap_usd, liquidity_usd, volume_1h_usd,
                     rationale_json, evidence_json, risk_warnings_json, missing_data_json,
-                    safety_status, recommended_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    safety_status, recommended_at, cycle_at, published_at,
+                    outcome_enrollment_status, outcome_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO NOTHING
                 """,
                 [
@@ -467,7 +751,11 @@ class TerminalDatabase:
                     json.dumps(rec.get("risk_warnings") or []),
                     json.dumps(rec.get("missing_data") or []),
                     rec.get("safety_status", "UNKNOWN"),
-                    rec.get("recommended_at") or _utc_now_iso(),
+                    pub_iso,
+                    cyc_iso,
+                    pub_iso,
+                    rec.get("outcome_enrollment_status", "ENROLLED"),
+                    rec.get("outcome_id"),
                 ],
             )
 

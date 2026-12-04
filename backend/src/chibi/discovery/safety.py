@@ -43,6 +43,24 @@ def _is_active_authority(val: Any) -> bool:
     return str(val).strip().lower() not in _NULL_AUTHORITIES
 
 
+def is_valid_rugcheck_schema(report: Any) -> bool:
+    """Strictly validate RugCheck summary payload before trusting a VERIFIED_CLEAR result."""
+    if not isinstance(report, dict):
+        return False
+    has_risks = isinstance(report.get("risks"), list)
+    has_rugged = isinstance(report.get("rugged"), bool)
+    has_score = isinstance(report.get("riskScore"), (int, float)) or isinstance(report.get("score"), (int, float))
+    if not (has_risks or has_rugged or has_score):
+        return False
+    if "risks" in report and not isinstance(report.get("risks"), list):
+        return False
+    if "topHolders" in report and report.get("topHolders") is not None and not isinstance(report.get("topHolders"), list):
+        return False
+    if "markets" in report and report.get("markets") is not None and not isinstance(report.get("markets"), list):
+        return False
+    return True
+
+
 def evaluate_rugcheck_report(
     report: dict[str, Any],
     config: TerminalConfig,
@@ -120,6 +138,9 @@ def evaluate_jupiter_shield(payload: dict[str, Any], mint: str) -> tuple[bool, l
         entry = next((x for x in payload["data"] if isinstance(x, dict) and x.get("mint") == mint), None)
 
     if not isinstance(entry, dict):
+        return False, []
+    raw_warnings = entry.get("warnings")
+    if raw_warnings is not None and not isinstance(raw_warnings, list):
         return False, []
 
     warnings: list[str] = []
@@ -200,9 +221,9 @@ class SafetyIntelligence:
         if jup_is_sus is True:
             warnings.append("Jupiter Token v2: flagged as suspicious (isSus)")
 
-        # 1. RugCheck summary
+        # 1. RugCheck summary (strictly schema-validated)
         rc_data = await fetch_rugcheck_summary(client, self._config, mint)
-        if rc_data is not None:
+        if rc_data is not None and is_valid_rugcheck_schema(rc_data):
             rugcheck_status = "OK"
             if self._health:
                 self._health.record_success("rugcheck")
@@ -210,9 +231,9 @@ class SafetyIntelligence:
             warnings.extend(rc_warnings)
         else:
             rugcheck_status = "UNAVAILABLE"
-            missing_checks.append("rugcheck_unavailable")
+            missing_checks.append("rugcheck_unavailable" if rc_data is None else "rugcheck_malformed_schema")
             if self._health:
-                self._health.record_error("rugcheck", detail="RugCheck summary unavailable or unrecognized")
+                self._health.record_error("rugcheck", detail="RugCheck summary unavailable or malformed schema")
 
         # 2. Jupiter Shield
         shield_payload = prefetched_shield
