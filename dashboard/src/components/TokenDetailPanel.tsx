@@ -32,6 +32,7 @@ interface TokenDetailPanelProps {
   defaultMaxImpactPct: number;
   onRequestUnlock: () => void;
   onTradeSettled: () => Promise<void>;
+  onPositionUpdated?: (pos: PaperPositionRecord) => void;
   onClose: () => void;
   onToggleWatchlist: (token: RankedTokenItem) => Promise<void>;
 }
@@ -70,6 +71,7 @@ export function TokenDetailPanel({
   defaultMaxImpactPct,
   onRequestUnlock,
   onTradeSettled,
+  onPositionUpdated,
   onClose,
   onToggleWatchlist,
 }: TokenDetailPanelProps) {
@@ -109,17 +111,25 @@ export function TokenDetailPanel({
     };
   }, [mint]);
 
-  // Live 5s price & flow refresh while viewing an active position so the Risk Gauge moves in real time
-  const hasOpenPosition = openPosition != null && openPosition.status === "OPEN";
+  // Live 5s token + shared backend position valuation refresh while viewing an open position
+  const [livePosition, setLivePosition] = useState<PaperPositionRecord | null>(openPosition ?? null);
   useEffect(() => {
-    if (!hasOpenPosition) return;
+    setLivePosition(openPosition ?? null);
+  }, [openPosition]);
+
+  const activePosition = livePosition ?? openPosition ?? null;
+  const hasOpenPosition = activePosition != null && activePosition.status === "OPEN";
+  const activePositionId = activePosition?.position_id ?? null;
+
+  useEffect(() => {
+    if (!hasOpenPosition || !activePositionId) return;
     let activeController: AbortController | null = null;
     const poll = () => {
       if (typeof document !== "undefined" && document.hidden) return;
       activeController?.abort();
       const controller = new AbortController();
       activeController = controller;
-      fetch(`/api/tokens/${encodeURIComponent(mint)}`, {
+      void fetch(`/api/tokens/${encodeURIComponent(mint)}`, {
         cache: "no-store",
         signal: controller.signal,
       })
@@ -131,15 +141,35 @@ export function TokenDetailPanel({
         .catch(() => {
           // Ignore transient/aborted background refreshes
         });
+
+      void fetch(`/api/paper/positions/${encodeURIComponent(activePositionId)}`, {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const pos = (await res.json()) as PaperPositionRecord;
+          if (!controller.signal.aborted) {
+            setLivePosition(pos);
+            onPositionUpdated?.(pos);
+          }
+        })
+        .catch(() => {
+          // Ignore transient/aborted background refreshes
+        });
     };
     const timer = setInterval(poll, 5000);
     return () => {
       clearInterval(timer);
       activeController?.abort();
     };
-  }, [mint, hasOpenPosition]);
+  }, [mint, hasOpenPosition, activePositionId, onPositionUpdated]);
 
-  const token = detail?.token ?? initialToken;
+  const baseToken = detail?.token ?? initialToken;
+  const token =
+    baseToken && initialToken && baseToken.mint === initialToken.mint
+      ? { ...baseToken, in_watchlist: initialToken.in_watchlist }
+      : baseToken;
 
   const copyMint = async () => {
     try {
@@ -260,12 +290,17 @@ export function TokenDetailPanel({
           </div>
 
           {/* Real-Time Position Risk Gauge (only shown when holding an active position for this token) */}
-          {hasOpenPosition && openPosition && (
-            <PositionRiskGauge token={token} position={openPosition} />
+          {hasOpenPosition && activePosition && (
+            <PositionRiskGauge token={token} position={activePosition} />
           )}
 
           {/* 1. Prominent Candlestick Chart */}
-          <CandlestickChart mint={token.mint} pairAddress={token.pair_address} symbol={token.symbol} />
+          <CandlestickChart
+            mint={token.mint}
+            pairAddress={token.pair_address}
+            symbol={token.symbol}
+            currentPriceUsd={token.price_usd}
+          />
 
           {/* 2. Prominent Manual Paper Trade Controls */}
           <PaperTradePanel
@@ -274,7 +309,7 @@ export function TokenDetailPanel({
             pairAddress={token.pair_address}
             authenticated={authenticated}
             availableSol={availableSol}
-            openPosition={openPosition}
+            openPosition={activePosition}
             presets={presets}
             amountPresets={amountPresets}
             defaultSlippageBps={defaultSlippageBps}
@@ -284,23 +319,23 @@ export function TokenDetailPanel({
           />
 
           {/* 3. Existing Open Position Summary + Protection Toggle */}
-          {openPosition && (
+          {activePosition && (
             <div className="rounded-xl border border-sky-500/30 bg-sky-950/15 p-3.5 space-y-2.5">
               <div className="flex items-center justify-between">
                 <div>
                   <div className="text-xs font-semibold text-sky-200">
-                    Your Open Paper Position ({openPosition.remaining_token_ui.toLocaleString()} {token.symbol})
+                    Your Open Paper Position ({activePosition.remaining_token_ui.toLocaleString()} {token.symbol})
                   </div>
                   <div className="text-[11px] text-slate-400 tabular-nums">
-                    Cost {openPosition.remaining_cost_sol.toFixed(4)} SOL · Val{" "}
-                    {openPosition.current_value_sol != null ? `${openPosition.current_value_sol.toFixed(4)} SOL` : "Unknown"}
-                    {openPosition.unrealized_pnl_pct != null && (
+                    Cost {activePosition.remaining_cost_sol.toFixed(4)} SOL · Val{" "}
+                    {activePosition.current_value_sol != null ? `${activePosition.current_value_sol.toFixed(4)} SOL` : "Unknown"}
+                    {activePosition.unrealized_pnl_pct != null && (
                       <span
                         className={`ml-1.5 font-medium ${
-                          openPosition.unrealized_pnl_pct >= 0 ? "text-emerald-400" : "text-rose-400"
+                          activePosition.unrealized_pnl_pct >= 0 ? "text-emerald-400" : "text-rose-400"
                         }`}
                       >
-                        ({fmtPct(openPosition.unrealized_pnl_pct)})
+                        ({fmtPct(activePosition.unrealized_pnl_pct)})
                       </span>
                     )}
                   </div>
@@ -311,12 +346,12 @@ export function TokenDetailPanel({
                   className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25"
                 >
                   <Shield className="h-3.5 w-3.5" />
-                  {openPosition.protection ? `${openPosition.protection.status}` : "Protect"}
+                  {activePosition.protection ? `${activePosition.protection.status}` : "Protect"}
                 </button>
               </div>
               {showProtectionEdit && (
                 <ProtectionManager
-                  position={openPosition}
+                  position={activePosition}
                   presets={presets}
                   onUpdated={async () => {
                     await onTradeSettled();

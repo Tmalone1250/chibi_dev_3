@@ -263,6 +263,7 @@ class PaperPositionRecord(BaseModel):
     unrealized_pnl_lamports: Optional[int] = None
     unrealized_pnl_sol: Optional[float] = None
     unrealized_pnl_pct: Optional[float] = None
+    net_lifecycle_pnl_pct: Optional[float] = None
     last_valuation_at: Optional[str] = None
     opened_at: str
     closed_at: Optional[str] = None

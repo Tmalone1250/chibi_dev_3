@@ -3,11 +3,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import type { OhlcvCandle, OhlcvResponse } from "@/lib/discovery-types";
+import { mergeOhlcvCandles } from "@/lib/ohlcv-utils";
 
 interface CandlestickChartProps {
   mint: string;
   pairAddress: string;
   symbol: string;
+  currentPriceUsd?: number | null;
+  refreshIntervalMs?: number;
 }
 
 type Timeframe = "1m" | "5m" | "15m";
@@ -27,57 +30,150 @@ function formatTime(ts: number): string {
   }
 }
 
-export function CandlestickChart({ mint, pairAddress, symbol }: CandlestickChartProps) {
+function formatIsoTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return "—";
+  }
+}
+
+export function CandlestickChart({
+  mint,
+  pairAddress,
+  symbol,
+  currentPriceUsd,
+  refreshIntervalMs = 30000,
+}: CandlestickChartProps) {
   const [timeframe, setTimeframe] = useState<Timeframe>("5m");
   const [data, setData] = useState<OhlcvResponse | null>(null);
+  const [candles, setCandles] = useState<OhlcvCandle[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hovered, setHovered] = useState<OhlcvCandle | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
 
-  const loadCandles = useCallback(async () => {
-    abortRef.current?.abort();
-    if (!pairAddress) {
-      setData(null);
-      setLoading(false);
-      return;
-    }
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setLoading(true);
-    setError(null);
-    try {
-      const url = `/api/tokens/${encodeURIComponent(mint)}/ohlcv?timeframe=${timeframe}&pair_address=${encodeURIComponent(pairAddress)}`;
-      const res = await fetch(url, { cache: "no-store", signal: controller.signal });
-      const json = await res.json();
-      if (controller.signal.aborted) return;
-      if (!res.ok) {
-        setError(json?.detail || `HTTP ${res.status}`);
+  const abortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const candlesRef = useRef<OhlcvCandle[]>([]);
+  candlesRef.current = candles;
+
+  const fetchCandles = useCallback(
+    async (opts?: { forceRefresh?: boolean; incremental?: boolean; background?: boolean }) => {
+      const forceRefresh = Boolean(opts?.forceRefresh);
+      const incremental = Boolean(opts?.incremental);
+      const background = Boolean(opts?.background);
+
+      if (!pairAddress) {
+        abortRef.current?.abort();
         setData(null);
-      } else {
-        setData(json as OhlcvResponse);
-      }
-    } catch (err) {
-      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        setCandles([]);
+        setLoading(false);
         return;
       }
-      setError("Unable to load chart candles.");
-      setData(null);
-    } finally {
-      if (!controller.signal.aborted) {
-        setLoading(false);
-      }
-    }
-  }, [mint, pairAddress, timeframe]);
 
+      if (background && inFlightRef.current) {
+        return;
+      }
+
+      if (!background) {
+        abortRef.current?.abort();
+      }
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const reqSeq = ++requestSeqRef.current;
+      inFlightRef.current = true;
+
+      if (!background || candlesRef.current.length === 0) {
+        setLoading(true);
+      }
+      if (!background) {
+        setError(null);
+      }
+
+      try {
+        const params = new URLSearchParams({
+          timeframe,
+          pair_address: pairAddress,
+        });
+        if (forceRefresh) params.set("refresh", "true");
+        if (incremental && candlesRef.current.length > 0) params.set("incremental", "true");
+
+        const url = `/api/tokens/${encodeURIComponent(mint)}/ohlcv?${params.toString()}`;
+        const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+        const json = await res.json();
+        if (controller.signal.aborted || reqSeq !== requestSeqRef.current) return;
+
+        if (!res.ok) {
+          const msg = json?.detail || `HTTP ${res.status}`;
+          setError(msg);
+          return;
+        }
+
+        const resp = json as OhlcvResponse;
+        setData(resp);
+        if (resp.candles && resp.candles.length > 0) {
+          setCandles((prev) => (incremental ? mergeOhlcvCandles(prev, resp.candles) : resp.candles));
+          setError(null);
+        } else if (candlesRef.current.length === 0) {
+          setCandles([]);
+        } else if (resp.error) {
+          setError(resp.error);
+        }
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          reqSeq !== requestSeqRef.current ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setError("Unable to refresh chart candles.");
+      } finally {
+        if (reqSeq === requestSeqRef.current) {
+          inFlightRef.current = false;
+          setLoading(false);
+        }
+      }
+    },
+    [mint, pairAddress, timeframe],
+  );
+
+  // Initial load & reset when mint / pairAddress / timeframe changes
   useEffect(() => {
-    void loadCandles();
+    setCandles([]);
+    setData(null);
+    setHovered(null);
+    void fetchCandles({ forceRefresh: false, incremental: false, background: false });
     return () => {
       abortRef.current?.abort();
     };
-  }, [loadCandles]);
+  }, [fetchCandles]);
 
-  const candles = data?.candles ?? [];
+  // Bounded automatic refresh while visible
+  useEffect(() => {
+    if (!pairAddress || refreshIntervalMs <= 0) return;
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void fetchCandles({ forceRefresh: false, incremental: true, background: true });
+    };
+    const timer = setInterval(tick, refreshIntervalMs);
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        tick();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+    };
+  }, [pairAddress, refreshIntervalMs, fetchCandles]);
 
   const metrics = useMemo(() => {
     if (candles.length === 0) return null;
@@ -105,6 +201,7 @@ export function CandlestickChart({ mint, pairAddress, symbol }: CandlestickChart
   };
 
   const activeCandle = hovered ?? (candles.length > 0 ? candles[candles.length - 1] : null);
+  const latestTs = data?.latest_candle_at ?? (candles.length > 0 ? Math.trunc(candles[candles.length - 1].timestamp) : null);
 
   return (
     <div className="rounded-xl border border-slate-800/80 bg-[#0a0f1c] p-3">
@@ -122,6 +219,16 @@ export function CandlestickChart({ mint, pairAddress, symbol }: CandlestickChart
               }`}
             >
               {candles.length === 0 ? "UNAVAILABLE" : data.stale ? "STALE" : "LIVE"} · {data.provider}
+            </span>
+          )}
+          {data?.has_forming_candle && (
+            <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-300">
+              FORMING
+            </span>
+          )}
+          {!data?.has_forming_candle && typeof currentPriceUsd === "number" && currentPriceUsd > 0 && (
+            <span className="rounded-full border border-slate-700/70 bg-slate-900/70 px-2 py-0.5 font-mono text-[10px] text-slate-300 tabular-nums">
+              Mkt: {formatUsd(currentPriceUsd)}
             </span>
           )}
           {activeCandle && (
@@ -147,7 +254,7 @@ export function CandlestickChart({ mint, pairAddress, symbol }: CandlestickChart
           ))}
           <button
             type="button"
-            onClick={() => void loadCandles()}
+            onClick={() => void fetchCandles({ forceRefresh: true, incremental: true, background: false })}
             className="ml-0.5 rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
             aria-label="Reload chart"
           >
@@ -160,7 +267,7 @@ export function CandlestickChart({ mint, pairAddress, symbol }: CandlestickChart
         <div className="flex h-48 items-center justify-center rounded-lg border border-dashed border-slate-800 text-xs text-slate-500">
           No validated pool address available for charting.
         </div>
-      ) : error ? (
+      ) : error && candles.length === 0 ? (
         <div className="flex h-48 items-center justify-center rounded-lg border border-rose-500/30 bg-rose-950/20 text-xs text-rose-300">
           {error}
         </div>
@@ -169,61 +276,84 @@ export function CandlestickChart({ mint, pairAddress, symbol }: CandlestickChart
           {loading ? "Loading market candles..." : data?.error || "No verified candles returned for this timeframe."}
         </div>
       ) : (
-        <svg
-          viewBox={`0 0 ${W} ${H}`}
-          className="h-52 w-full select-none"
-          onMouseLeave={() => setHovered(null)}
-        >
-          {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
-            const y = PAD_T + frac * plotH;
-            const p = metrics ? metrics.maxP - frac * (metrics.maxP - metrics.minP) : 0;
-            return (
-              <g key={frac}>
-                <line x1={PAD_L} y1={y} x2={PAD_L + plotW} y2={y} stroke="#1e293b" strokeWidth="0.6" strokeDasharray="2 3" />
-                <text x={PAD_L + plotW + 5} y={y + 3} fill="#64748b" fontSize="9.5" className="tabular-nums">
-                  {formatUsd(p)}
-                </text>
-              </g>
-            );
-          })}
-          {candles.map((c, idx) => {
-            const step = plotW / Math.max(candles.length, 1);
-            const cx = PAD_L + idx * step + step / 2;
-            const bodyW = Math.max(2.5, Math.min(11, step * 0.65));
-            const up = c.close >= c.open;
-            const color = up ? "#10b981" : "#f43f5e";
-            const yHigh = yFor(c.high);
-            const yLow = yFor(c.low);
-            const yOpen = yFor(c.open);
-            const yClose = yFor(c.close);
-            const bodyTop = Math.min(yOpen, yClose);
-            const bodyH = Math.max(1.5, Math.abs(yClose - yOpen));
-            const volH = metrics ? ((c.volume || 0) / metrics.maxVol) * 26 : 0;
-            const isActive = hovered?.timestamp === c.timestamp;
-            return (
-              <g
-                key={`${c.timestamp}-${idx}`}
-                onMouseEnter={() => setHovered(c)}
-                className="cursor-crosshair"
-              >
-                <rect x={PAD_L + idx * step} y={PAD_T} width={step} height={plotH + 20} fill="transparent" />
-                {isActive && (
-                  <line x1={cx} y1={PAD_T} x2={cx} y2={H - 8} stroke="#38bdf8" strokeWidth="0.6" strokeDasharray="2 2" />
-                )}
-                <rect
-                  x={cx - bodyW / 2}
-                  y={H - 8 - volH}
-                  width={bodyW}
-                  height={Math.max(1, volH)}
-                  fill={color}
-                  opacity="0.22"
-                />
-                <line x1={cx} y1={yHigh} x2={cx} y2={yLow} stroke={color} strokeWidth="1.2" />
-                <rect x={cx - bodyW / 2} y={bodyTop} width={bodyW} height={bodyH} fill={color} rx="0.8" />
-              </g>
-            );
-          })}
-        </svg>
+        <>
+          <svg
+            viewBox={`0 0 ${W} ${H}`}
+            className="h-52 w-full select-none"
+            onMouseLeave={() => setHovered(null)}
+          >
+            {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
+              const y = PAD_T + frac * plotH;
+              const p = metrics ? metrics.maxP - frac * (metrics.maxP - metrics.minP) : 0;
+              return (
+                <g key={frac}>
+                  <line x1={PAD_L} y1={y} x2={PAD_L + plotW} y2={y} stroke="#1e293b" strokeWidth="0.6" strokeDasharray="2 3" />
+                  <text x={PAD_L + plotW + 5} y={y + 3} fill="#64748b" fontSize="9.5" className="tabular-nums">
+                    {formatUsd(p)}
+                  </text>
+                </g>
+              );
+            })}
+            {candles.map((c, idx) => {
+              const step = plotW / Math.max(candles.length, 1);
+              const cx = PAD_L + idx * step + step / 2;
+              const bodyW = Math.max(2.5, Math.min(11, step * 0.65));
+              const up = c.close >= c.open;
+              const color = up ? "#10b981" : "#f43f5e";
+              const isForming = c.state === "FORMING";
+              const yHigh = yFor(c.high);
+              const yLow = yFor(c.low);
+              const yOpen = yFor(c.open);
+              const yClose = yFor(c.close);
+              const bodyTop = Math.min(yOpen, yClose);
+              const bodyH = Math.max(1.5, Math.abs(yClose - yOpen));
+              const volH = metrics ? ((c.volume || 0) / metrics.maxVol) * 26 : 0;
+              const isActive = hovered?.timestamp === c.timestamp;
+              return (
+                <g
+                  key={`${c.timestamp}-${idx}`}
+                  onMouseEnter={() => setHovered(c)}
+                  className="cursor-crosshair"
+                >
+                  <rect x={PAD_L + idx * step} y={PAD_T} width={step} height={plotH + 20} fill="transparent" />
+                  {isActive && (
+                    <line x1={cx} y1={PAD_T} x2={cx} y2={H - 8} stroke="#38bdf8" strokeWidth="0.6" strokeDasharray="2 2" />
+                  )}
+                  <rect
+                    x={cx - bodyW / 2}
+                    y={H - 8 - volH}
+                    width={bodyW}
+                    height={Math.max(1, volH)}
+                    fill={color}
+                    opacity={isForming ? "0.14" : "0.22"}
+                  />
+                  <line x1={cx} y1={yHigh} x2={cx} y2={yLow} stroke={color} strokeWidth="1.2" />
+                  <rect
+                    x={cx - bodyW / 2}
+                    y={bodyTop}
+                    width={bodyW}
+                    height={bodyH}
+                    fill={color}
+                    fillOpacity={isForming ? 0.65 : 1}
+                    stroke={isForming ? "#38bdf8" : "none"}
+                    strokeWidth={isForming ? 0.8 : 0}
+                    rx="0.8"
+                  />
+                </g>
+              );
+            })}
+          </svg>
+          <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
+            <span>
+              Fetch: {formatIsoTime(data?.fetched_at)} · Latest bar: {latestTs ? formatTime(latestTs) : "—"}
+            </span>
+            {(error || (data?.stale && data?.error)) && (
+              <span className="text-amber-300">
+                Refresh warning: {error || data?.error}
+              </span>
+            )}
+          </div>
+        </>
       )}
     </div>
   );

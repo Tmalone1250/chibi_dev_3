@@ -10,7 +10,7 @@ from chibi.clients.dexscreener import (
     select_best_solana_pair,
     select_pinned_dexscreener_pair,
 )
-from chibi.clients.geckoterminal import Candle, GeckoTerminalClient, OhlcvFetchResult
+from chibi.clients.ohlcv import Candle, OhlcvFetchResult
 from chibi.clients.helius import HeliusClient, parse_helius_swap_event, verify_helius_auth
 from chibi.clients.jupiter import JupiterClient
 from chibi.clients.rugcheck import fetch_rugcheck_summary
@@ -18,7 +18,6 @@ from chibi.clients.rugcheck import fetch_rugcheck_summary
 __all__ = [
     "BirdeyeClient",
     "Candle",
-    "GeckoTerminalClient",
     "HeliusClient",
     "JupiterClient",
     "OhlcvFetchResult",

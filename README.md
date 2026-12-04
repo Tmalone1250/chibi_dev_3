@@ -7,7 +7,7 @@ A mobile-first Solana token discovery and manual paper-trading terminal with tra
 
 ## Key Features
 
-- **Discover**: Automated multi-source Solana token discovery (Jupiter, Birdeye, DexScreener, GeckoTerminal, Helius, RugCheck) with deterministic opportunity ranking across `Recommended`, `Trending`, and `New` feeds plus instant search by symbol, name, or mint address.
+- **Discover**: Automated multi-source Solana token discovery (Jupiter, Birdeye, DexScreener, Helius, RugCheck) with deterministic opportunity ranking across `Recommended`, `Trending`, and `New` feeds plus instant search by symbol, name, or mint address.
 - **Token Detail & Charts**: Copyable contract address, compact market metrics (price, market cap, liquidity, 24h volume, age), interactive candlestick chart (`1m`, `5m`, `15m`) with hover OHLC crosshair and honest provenance (`LIVE` / `STALE` / `UNAVAILABLE`), expandable Discovery Evidence, and Risk Assessment.
 - **Manual Paper Trading**: Live Jupiter quote preview with expiration countdown, automatic quote invalidation on input changes, configurable SOL presets, partial (`25%` / `50%` / `75%` / `100%`) or exact-quantity sells, atomic DuckDB settlement, and explicit estimated simulated fee labeling.
 - **User-Configured Position Protection**: Optional per-position Stop Loss, Take Profit ladder, Break-Even stop, Trailing Stop Loss, and Trailing Take Profit with explicit exit slippage/price-impact limits, versioned configs, and verified freshness/provenance checks.

@@ -121,11 +121,17 @@ class PaperTradingService:
         unrealized_lam: Optional[int] = None
         unrealized_sol: Optional[float] = None
         unrealized_pct: Optional[float] = None
+        net_lifecycle_pct: Optional[float] = None
         if row.get("status") == "OPEN" and val_lam is not None:
             unrealized_lam = int(val_lam) - rem_cost
             unrealized_sol = round(unrealized_lam / LAMPORTS_PER_SOL, 6)
             if rem_cost > 0:
                 unrealized_pct = round((unrealized_lam / rem_cost) * 100.0, 2)
+            if init_cost > 0:
+                realized_proceeds = int(row.get("realized_proceeds_lamports") or 0)
+                est_exit_fee = int(self._config.PAPER_ESTIMATED_NETWORK_FEE_LAMPORTS)
+                net_val = realized_proceeds + int(val_lam) - est_exit_fee
+                net_lifecycle_pct = round(((net_val - init_cost) / init_cost) * 100.0, 2)
 
         prot_row = self._repo.get_protection_for_position(str(row["position_id"]))
         prot_model = ProtectionPlanRecord.model_validate(prot_row) if prot_row else None
@@ -162,6 +168,7 @@ class PaperTradingService:
             unrealized_pnl_lamports=unrealized_lam,
             unrealized_pnl_sol=unrealized_sol,
             unrealized_pnl_pct=unrealized_pct,
+            net_lifecycle_pnl_pct=net_lifecycle_pct,
             last_valuation_at=row.get("last_valuation_at"),
             opened_at=str(row["opened_at"]),
             closed_at=row.get("closed_at"),

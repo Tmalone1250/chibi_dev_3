@@ -1,5 +1,5 @@
 """Regression tests for runtime stabilization: secret redaction, single-flight dedupe,
-non-blocking GeckoTerminal backoff, and batched discovery persistence.
+non-blocking Birdeye backoff, and batched discovery persistence.
 """
 
 from __future__ import annotations
@@ -13,9 +13,9 @@ import httpx
 import pytest
 
 from chibi.clients.birdeye import BirdeyeClient
-from chibi.clients.geckoterminal import Candle, GeckoTerminalClient, OhlcvFetchResult
 from chibi.clients.helius import HeliusClient
 from chibi.clients.jupiter import JupiterClient
+from chibi.clients.ohlcv import Candle, OhlcvFetchResult
 from chibi.config import TerminalConfig
 from chibi.discovery.pipeline import DiscoveryPipeline
 from chibi.discovery.provider_health import ProviderHealthTracker
@@ -71,11 +71,11 @@ async def test_token_detail_and_ohlcv_single_flight_deduplication() -> None:
     cfg = TerminalConfig(
         TERMINAL_DUCKDB_PATH=":memory:",
         HELIUS_API_KEY="helius-test-key-123456",
-        BIRDEYE_ENABLED=False,
+        BIRDEYE_ENABLED=True,
+        BIRDEYE_API_KEY="birdeye-test-key-123456",
     )
     db = TerminalDatabase(":memory:")
     health = ProviderHealthTracker()
-    gecko = GeckoTerminalClient(cfg)
     helius = HeliusClient(cfg)
     birdeye = BirdeyeClient(cfg, budget_store=db)
     jupiter = JupiterClient(cfg)
@@ -83,7 +83,6 @@ async def test_token_detail_and_ohlcv_single_flight_deduplication() -> None:
         config=cfg,
         db=db,
         birdeye=birdeye,
-        gecko=gecko,
         helius=helius,
         jupiter=jupiter,
         health_tracker=health,
@@ -93,7 +92,7 @@ async def test_token_detail_and_ohlcv_single_flight_deduplication() -> None:
     pair_addr = "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj"
     dex_calls = 0
     helius_calls = 0
-    gecko_calls = 0
+    birdeye_calls = 0
 
     async def fake_dex(_client: Any, _cfg: Any, _mints: list[str]) -> list[dict[str, Any]]:
         nonlocal dex_calls
@@ -122,14 +121,14 @@ async def test_token_detail_and_ohlcv_single_flight_deduplication() -> None:
         await asyncio.sleep(0.05)
         return [], 1
 
-    async def fake_gecko_ohlcv(_client: Any, _pair: str, **_kwargs: Any) -> OhlcvFetchResult:
-        nonlocal gecko_calls
-        gecko_calls += 1
+    async def fake_birdeye_ohlcv(_client: Any, _pair: str, **_kwargs: Any) -> OhlcvFetchResult:
+        nonlocal birdeye_calls
+        birdeye_calls += 1
         await asyncio.sleep(0.05)
         return OhlcvFetchResult(
             candles=[Candle(timestamp=1700000000.0, open=1.0, high=1.1, low=0.9, close=1.05, volume=100.0)],
             timeframe="5m",
-            source="network_200",
+            source="birdeye_200",
             last_status=200,
             last_ok_at=1700000000.0,
         )
@@ -139,7 +138,7 @@ async def test_token_detail_and_ohlcv_single_flight_deduplication() -> None:
             patch("chibi.discovery.pipeline.fetch_dexscreener_pairs_batched", side_effect=fake_dex),
             patch.object(helius, "fetch_pool_swaps", side_effect=fake_helius),
             patch.object(pipeline.safety, "evaluate", new=AsyncMock(return_value=None)),
-            patch.object(gecko, "fetch_ohlcv", side_effect=fake_gecko_ohlcv),
+            patch.object(birdeye, "fetch_ohlcv_v3", side_effect=fake_birdeye_ohlcv),
         ):
             # 5 concurrent detail calls for the same mint must coalesce into 1 upstream fetch
             details = await asyncio.gather(*[pipeline.get_token_detail(client, mint) for _ in range(5)])
@@ -156,20 +155,20 @@ async def test_token_detail_and_ohlcv_single_flight_deduplication() -> None:
                 *[pipeline.get_ohlcv(client, mint=mint, timeframe="5m", pair_address=pair_addr) for _ in range(5)]
             )
             assert all(len(c.candles) == 1 for c in charts)
-            assert gecko_calls == 1
+            assert birdeye_calls == 1
 
     db.close()
 
 
 @pytest.mark.asyncio
-async def test_geckoterminal_429_shared_backoff_is_non_blocking() -> None:
+async def test_birdeye_429_shared_backoff_is_non_blocking() -> None:
     cfg = TerminalConfig(
         TERMINAL_DUCKDB_PATH=":memory:",
-        BIRDEYE_ENABLED=False,
+        BIRDEYE_ENABLED=True,
+        BIRDEYE_API_KEY="birdeye-test-key-123456",
     )
-    gecko = GeckoTerminalClient(cfg)
+    birdeye = BirdeyeClient(cfg)
     pair_addr = "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj"
-    mint = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
     calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -180,15 +179,100 @@ async def test_geckoterminal_429_shared_backoff_is_non_blocking() -> None:
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport) as client:
         # 1. Discovery call hits 429 -> activates shared backoff
-        mints = await gecko.fetch_trending_mints(client)
+        mints = await birdeye.fetch_new_listings(client)
         assert mints == []
-        assert gecko.is_backoff_active() is True
+        assert birdeye.is_backoff_active() is True
         assert calls == 1
 
-        # 2. Subsequent new_pools & OHLCV calls immediately honor shared backoff without issuing HTTP requests
-        new_mints = await gecko.fetch_new_pools_mints(client)
-        ohlcv = await gecko.fetch_ohlcv(client, pair_addr, aggregate=5, limit=30, wait_for_budget=False)
-        assert new_mints == []
+        # 2. Subsequent OHLCV & trades calls immediately honor shared backoff without issuing HTTP requests
+        ohlcv = await birdeye.fetch_ohlcv_v3(client, pair_addr, is_pair=True, interval="5m", limit=30)
+        trades = await birdeye.fetch_pair_trades(client, pair_addr)
+        assert trades is None
         assert ohlcv.source == "unavailable"
-        assert ohlcv.error == "global_429_backoff"
+        assert ohlcv.error == "rate_limited"
         assert calls == 1  # zero extra requests issued during backoff!
+
+
+@pytest.mark.asyncio
+async def test_open_position_mints_and_detail_snapshots_synchronized() -> None:
+    cfg = TerminalConfig(
+        TERMINAL_DUCKDB_PATH=":memory:",
+        BIRDEYE_ENABLED=False,
+        JUPITER_API_KEY="",
+    )
+    db = TerminalDatabase(":memory:")
+    health = ProviderHealthTracker()
+    birdeye = BirdeyeClient(cfg, budget_store=db)
+    helius = HeliusClient(cfg)
+    jupiter = JupiterClient(cfg)
+    pipeline = DiscoveryPipeline(
+        config=cfg,
+        db=db,
+        birdeye=birdeye,
+        helius=helius,
+        jupiter=jupiter,
+        health_tracker=health,
+    )
+
+    pos_mint = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+    pair_addr = "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj"
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO paper_positions (
+                position_id, account_id, mint, symbol, name, pair_address, dex_id,
+                token_decimals, status, initial_token_amount, remaining_token_amount,
+                initial_cost_lamports, remaining_cost_lamports, accumulated_fees_lamports,
+                realized_proceeds_lamports, realized_pnl_lamports, opened_at, updated_at
+            ) VALUES (
+                'pos-sync-1', 'default', ?, 'BONK', 'Bonk', ?, 'raydium',
+                5, 'OPEN', 1000, 1000, 100000000, 100000000, 5000, 0, 0,
+                '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z'
+            )
+            """,
+            [pos_mint, pair_addr],
+        )
+
+    assert pos_mint in db.get_open_position_mints()
+
+    async def fake_dex(_client: Any, _cfg: Any, mints: list[str]) -> list[dict[str, Any]]:
+        assert pos_mint in mints
+        return [
+            {
+                "chainId": "solana",
+                "dexId": "raydium",
+                "pairAddress": pair_addr,
+                "baseToken": {"address": pos_mint, "symbol": "BONK", "name": "Bonk"},
+                "quoteToken": {"address": "So11111111111111111111111111111111111111112", "symbol": "SOL"},
+                "priceUsd": "0.000025",
+                "priceNative": "0.00000012",
+                "liquidity": {"usd": 500000},
+                "fdv": 100000000,
+                "volume": {"m5": 12000, "h1": 90000, "h24": 1000000},
+                "txns": {"m5": {"buys": 12, "sells": 4}, "h1": {"buys": 80, "sells": 40}},
+                "priceChange": {"m5": 2.1, "h1": 5.5, "h24": 9.0},
+            }
+        ]
+
+    async with httpx.AsyncClient() as client:
+        with (
+            patch("chibi.discovery.pipeline.fetch_dexscreener_discovery_mints", new=AsyncMock(return_value=([], {}))),
+            patch("chibi.discovery.pipeline.fetch_dexscreener_pairs_batched", side_effect=fake_dex),
+            patch.object(pipeline.safety, "evaluate", new=AsyncMock(return_value=None)),
+        ):
+            res = await pipeline.run_discovery_cycle(client)
+            assert res["discovered_mints"] == 1
+            obs = db.get_token_observation(pos_mint)
+            assert obs is not None
+            assert float(obs["price_usd"]) == pytest.approx(0.000025)
+            pos_snap = pipeline._snapshots.summarize(pos_mint, pair_address=pair_addr)
+            assert pos_snap["snapshot_count"] == 1
+
+            # Calling get_token_detail on a fresh mint also records a market snapshot
+            pipeline._snapshots._series.clear()
+            detail = await pipeline.get_token_detail(client, pos_mint)
+            assert detail is not None
+            snap_summary = pipeline._snapshots.summarize(pos_mint, pair_address=pair_addr)
+            assert snap_summary["snapshot_count"] == 1
+
+    db.close()

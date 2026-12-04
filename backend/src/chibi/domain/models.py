@@ -167,7 +167,6 @@ class DiscoveryStatusResponse(BaseModel):
     watchlist_count: int = 0
     active_outcome_tracks: int = 0
     birdeye_queue_depth: int = 0
-    gecko_queue_depth: int = 0
     trading_authority: Literal[False] = False
 
 
@@ -178,6 +177,7 @@ class OhlcvCandle(BaseModel):
     low: float
     close: float
     volume: float
+    state: Literal["CLOSED", "FORMING"] = "CLOSED"
 
 
 class OhlcvResponse(BaseModel):
@@ -190,6 +190,11 @@ class OhlcvResponse(BaseModel):
     source: str
     stale: bool = False
     data_age_seconds: Optional[float] = None
+    fetched_at: Optional[str] = None
+    latest_candle_at: Optional[int] = None
+    has_forming_candle: bool = False
+    expected_candles: Optional[int] = None
+    returned_candles: int = 0
     error: Optional[str] = None
     candles: list[OhlcvCandle] = Field(default_factory=list)
 

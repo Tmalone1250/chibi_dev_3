@@ -10,14 +10,13 @@ from fastapi.testclient import TestClient
 from chibi.api.app import create_app
 from chibi.clients import (
     BirdeyeClient,
-    GeckoTerminalClient,
     HeliusClient,
     JupiterClient,
     fetch_dexscreener_pairs_batched,
     fetch_rugcheck_summary,
 )
 from chibi.clients.birdeye import parse_birdeye_ohlcv_v3
-from chibi.clients.geckoterminal import parse_retry_after_seconds, validate_and_parse_gecko_ohlcv
+from chibi.clients.ohlcv import parse_retry_after_seconds
 from chibi.config import TerminalConfig, load_config
 from chibi.domain.pool_identity import (
     SYSTEM_PROGRAM_ID,
@@ -86,14 +85,12 @@ def test_pool_identity_validation_without_signing_library() -> None:
 def test_reused_market_data_clients_import_and_have_no_execution_authority() -> None:
     cfg = TerminalConfig(_env_file=None)  # type: ignore[call-arg]
     birdeye = BirdeyeClient(cfg)
-    gecko = GeckoTerminalClient(cfg)
     helius = HeliusClient(cfg)
     jupiter = JupiterClient(cfg)
 
     assert callable(fetch_dexscreener_pairs_batched)
     assert callable(fetch_rugcheck_summary)
     assert birdeye.is_configured is False
-    assert gecko.is_backoff_active() is False
     assert helius.get_cached_roster_fast() == []
 
     # Verify JupiterClient is strictly read-only / quote-only (no tx submission)
@@ -116,9 +113,9 @@ def test_ohlcv_validation_and_cache_eviction() -> None:
     assert "fresh_2" in cache
 
     assert parse_retry_after_seconds("45") == 45.0
-    candles, err = validate_and_parse_gecko_ohlcv({"data": {"attributes": {"ohlcv_list": []}}})
-    assert candles == []
-    assert err == "empty_ohlcv"
+    empty_candles, empty_err = parse_birdeye_ohlcv_v3({"data": {"items": []}})
+    assert empty_candles == []
+    assert empty_err == "empty_ohlcv"
 
     b_candles, b_err = parse_birdeye_ohlcv_v3(
         {"data": {"items": [{"unix_time": 1700000000, "o": 1.0, "h": 1.2, "l": 0.9, "c": 1.1, "v": 100.0}]}}
@@ -155,7 +152,7 @@ def test_health_and_authenticated_providers_endpoints(tmp_path: Path) -> None:
         )
         assert wrong.status_code == 401
 
-        # Valid Bearer token succeeds and lists all 6 market data providers
+        # Valid Bearer token succeeds and lists all 5 market data providers
         ok = client.get(
             "/api/v1/health/providers",
             headers={"Authorization": "Bearer test-secret-key"},
@@ -165,7 +162,7 @@ def test_health_and_authenticated_providers_endpoints(tmp_path: Path) -> None:
         assert pdata["status"] == "ok"
         assert pdata["trading_authority"] is False
         names = [p["name"] for p in pdata["providers"]]
-        assert names == ["birdeye", "dexscreener", "geckoterminal", "helius", "jupiter", "rugcheck"]
+        assert names == ["birdeye", "dexscreener", "helius", "jupiter", "rugcheck"]
 
 
 def test_no_trading_or_autonomous_routes_exist(tmp_path: Path) -> None:

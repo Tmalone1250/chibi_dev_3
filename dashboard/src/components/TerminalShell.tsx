@@ -664,6 +664,16 @@ export function TerminalShell() {
                 defaultMaxImpactPct={defaultMaxImpactPct}
                 onRequestUnlock={() => setNav("settings")}
                 onTradeSettled={loadAll}
+                onPositionUpdated={(updatedPos) => {
+                  setPortfolio((prev) => {
+                    if (!prev) return prev;
+                    const idx = prev.open_positions.findIndex((p) => p.position_id === updatedPos.position_id);
+                    if (idx === -1) return prev;
+                    const nextOpen = [...prev.open_positions];
+                    nextOpen[idx] = updatedPos;
+                    return { ...prev, open_positions: nextOpen };
+                  });
+                }}
                 onClose={() => {
                   setSelectedMint(null);
                   setSelectedInitial(null);

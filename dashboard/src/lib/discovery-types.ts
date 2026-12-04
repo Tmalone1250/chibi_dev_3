@@ -146,6 +146,7 @@ export interface OhlcvCandle {
   low: number;
   close: number;
   volume: number;
+  state?: "CLOSED" | "FORMING";
 }
 
 export interface OhlcvResponse {
@@ -156,6 +157,11 @@ export interface OhlcvResponse {
   source: string;
   stale: boolean;
   data_age_seconds?: number | null;
+  fetched_at?: string | null;
+  latest_candle_at?: number | null;
+  has_forming_candle?: boolean;
+  expected_candles?: number | null;
+  returned_candles?: number;
   error?: string | null;
   candles: OhlcvCandle[];
 }

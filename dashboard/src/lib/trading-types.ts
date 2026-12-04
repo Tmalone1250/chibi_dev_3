@@ -149,6 +149,8 @@ export interface PaperPositionRecord {
   current_value_sol?: number | null;
   unrealized_pnl_sol?: number | null;
   unrealized_pnl_pct?: number | null;
+  net_lifecycle_pnl_pct?: number | null;
+  last_valuation_at?: string | null;
   opened_at: string;
   closed_at?: string | null;
   protection?: ProtectionPlanRecord | null;

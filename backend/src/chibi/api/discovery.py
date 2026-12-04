@@ -106,8 +106,10 @@ def build_discovery_router(
     @router.get("/tokens/{mint}/ohlcv", response_model=OhlcvResponse)
     async def token_ohlcv(
         mint: str,
-        timeframe: str = Query(default="5m", pattern="^(1m|5m|15m)$"),
+        timeframe: str = Query(default="5m"),
         pair_address: Optional[str] = Query(default=None),
+        refresh: bool = Query(default=False),
+        incremental: bool = Query(default=False),
     ) -> OhlcvResponse:
         if not is_valid_pubkey(mint):
             raise HTTPException(status_code=400, detail="Invalid Solana token mint address")
@@ -116,6 +118,8 @@ def build_discovery_router(
             mint=mint,
             timeframe=timeframe,
             pair_address=pair_address,
+            force_refresh=refresh,
+            incremental=incremental,
         )
 
     @router.get("/watchlist", response_model=list[WatchlistItem])

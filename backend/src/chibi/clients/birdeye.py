@@ -13,13 +13,13 @@ from typing import Any, Optional
 
 import httpx
 
-from chibi.clients.geckoterminal import (
+from chibi.clients.ohlcv import (
     Candle,
     OhlcvFetchResult,
     parse_retry_after_seconds,
-    prune_timestamped_cache,
 )
 from chibi.config import TerminalConfig
+from chibi.storage.memory_guard import prune_timestamped_cache
 
 logger = logging.getLogger("chibi.clients.birdeye")
 
@@ -30,6 +30,24 @@ CU_COSTS: dict[str, int] = {
     "token_overview": 10,
     "token_holder": 30,
     "credits": 1,
+}
+
+BIRDEYE_TIMEFRAME_SECONDS: dict[str, int] = {
+    "1s": 1,
+    "15s": 15,
+    "30s": 30,
+    "1m": 60,
+    "3m": 180,
+    "5m": 300,
+    "15m": 900,
+    "30m": 1800,
+    "1H": 3600,
+    "2H": 7200,
+    "4H": 14400,
+    "6H": 21600,
+    "8H": 28800,
+    "12H": 43200,
+    "1D": 86400,
 }
 
 MAX_CACHE_ENTRIES = 300
@@ -219,6 +237,7 @@ class BirdeyeClient:
 
         # Background enrichment queue
         self._enrichment_queue: dict[str, dict[str, Any]] = {}
+        self._background_enrichment_deferred: int = 0
 
         # Optional WebSocket state
         self._ws_connected: bool = False
@@ -289,7 +308,15 @@ class BirdeyeClient:
             self._cu_window_events.popleft()
         return sum(c for _, c in self._cu_window_events)
 
-    def _can_spend_cu(self, endpoint_key: str) -> bool:
+    def _interactive_reserve_monthly_cu(self) -> int:
+        pct = max(0.0, min(0.5, float(getattr(self._config, "BIRDEYE_INTERACTIVE_RESERVE_PCT", 0.15))))
+        return int(self._cu_ceiling() * pct)
+
+    def _interactive_reserve_daily_cu(self) -> int:
+        pct = max(0.0, min(0.5, float(getattr(self._config, "BIRDEYE_INTERACTIVE_RESERVE_PCT", 0.15))))
+        return int(self._daily_cu_cap() * pct)
+
+    def _can_spend_cu(self, endpoint_key: str, *, priority: str = "interactive") -> bool:
         self._roll_month_if_needed()
         cost = CU_COSTS.get(endpoint_key, 20)
         ceiling = self._cu_ceiling()
@@ -299,6 +326,11 @@ class BirdeyeClient:
         if self._account_remaining_total is not None and self._account_remaining_total < cost:
             self._cu_hard_stopped = True
             return False
+        if priority == "background":
+            if (self._cu_used_month + cost) > max(0, ceiling - self._interactive_reserve_monthly_cu()):
+                return False
+            if (self._cu_used_day + cost) > max(0, self._daily_cu_cap() - self._interactive_reserve_daily_cu()):
+                return False
         if endpoint_key != "credits":
             if self._cu_used_day + cost > self._daily_cu_cap():
                 return False
@@ -361,7 +393,13 @@ class BirdeyeClient:
         now = time.time() if now_ts is None else now_ts
         return now < self._backoff_until
 
-    async def _acquire_budget_slot(self, *, endpoint_key: str, wait_for_budget: bool) -> bool:
+    async def _acquire_budget_slot(
+        self,
+        *,
+        endpoint_key: str,
+        wait_for_budget: bool,
+        priority: str = "interactive",
+    ) -> bool:
         rps = max(0.5, float(self._config.BIRDEYE_RATE_LIMIT_RPS))
         while True:
             wait_sec = 0.0
@@ -369,7 +407,7 @@ class BirdeyeClient:
                 now = time.time()
                 if now < self._backoff_until:
                     return False
-                if not self._can_spend_cu(endpoint_key):
+                if not self._can_spend_cu(endpoint_key, priority=priority):
                     return False
                 cutoff = now - 1.0
                 while self._request_timestamps and self._request_timestamps[0] <= cutoff:
@@ -431,12 +469,19 @@ class BirdeyeClient:
         endpoint_key: str,
         label: str,
         wait_for_budget: bool = True,
+        priority: str = "interactive",
     ) -> tuple[int, Optional[dict[str, Any]], Optional[str]]:
         if not self.is_configured:
             return 0, None, "birdeye_unconfigured"
-        acquired = await self._acquire_budget_slot(endpoint_key=endpoint_key, wait_for_budget=wait_for_budget)
+        acquired = await self._acquire_budget_slot(
+            endpoint_key=endpoint_key,
+            wait_for_budget=wait_for_budget,
+            priority=priority,
+        )
         if not acquired:
-            return 0, None, "cu_budget_exhausted" if self._cu_hard_stopped else "rate_limit_or_backoff"
+            if self._cu_hard_stopped or not self._can_spend_cu(endpoint_key, priority=priority):
+                return 0, None, "cu_budget_exhausted"
+            return 0, None, "rate_limit_or_backoff"
 
         url = f"{self._config.BIRDEYE_BASE_URL.rstrip('/')}{path}"
         async with self._get_semaphore():
@@ -492,23 +537,48 @@ class BirdeyeClient:
 
         return await self._dedup_call("new_listing", _run)
 
-    def get_cached_ohlcv(self, address: str, *, interval: str = "1m", limit: int = 60, now_ts: Optional[float] = None) -> Optional[OhlcvFetchResult]:
-        if not address:
+    @staticmethod
+    def _ohlcv_cache_key(address: str, *, is_pair: bool, interval: str) -> str:
+        addr_type = "pair" if is_pair else "token"
+        return f"birdeye:{addr_type}:{address}:{interval}"
+
+    def get_cached_ohlcv(
+        self,
+        address: str,
+        *,
+        is_pair: bool = True,
+        interval: str = "1m",
+        limit: int = 60,
+        allow_stale: bool = False,
+        now_ts: Optional[float] = None,
+    ) -> Optional[OhlcvFetchResult]:
+        if not address or interval not in BIRDEYE_TIMEFRAME_SECONDS:
             return None
         now = time.time() if now_ts is None else now_ts
-        cached = self._ohlcv_cache.get(f"{address}:{interval}")
-        if cached and (now - float(cached["fetched_at"])) < self._config.BIRDEYE_OHLCV_CACHE_SECONDS:
-            candles: list[Candle] = list(cached["candles"])
-            if int(cached.get("requested_limit") or 0) >= limit or len(candles) >= limit:
-                self._cache_hits += 1
-                return OhlcvFetchResult(
-                    candles=candles[-limit:] if len(candles) > limit else candles,
-                    timeframe=interval,
-                    source="birdeye_cache",
-                    last_status=200,
-                    last_ok_at=float(cached["fetched_at"]),
-                )
-        return None
+        cache_key = self._ohlcv_cache_key(address, is_pair=is_pair, interval=interval)
+        cached = self._ohlcv_cache.get(cache_key)
+        if not cached:
+            return None
+        candles: list[Candle] = list(cached["candles"])
+        if not candles:
+            return None
+        req_limit = int(cached.get("requested_limit") or 0)
+        if req_limit < limit and len(candles) < limit:
+            return None
+        fetched_at = float(cached["fetched_at"])
+        is_fresh = (now - fetched_at) < self._config.BIRDEYE_OHLCV_CACHE_SECONDS
+        if not is_fresh and not allow_stale:
+            return None
+        if is_fresh:
+            self._cache_hits += 1
+        return OhlcvFetchResult(
+            candles=candles[-limit:] if len(candles) > limit else candles,
+            timeframe=interval,
+            source="birdeye_cache_fresh" if is_fresh else "birdeye_cache_stale",
+            last_status=200,
+            last_ok_at=fetched_at,
+            requested_limit=req_limit,
+        )
 
     async def fetch_ohlcv_v3(
         self,
@@ -519,20 +589,50 @@ class BirdeyeClient:
         interval: str = "1m",
         limit: int = 60,
         wait_for_budget: bool = False,
+        force_refresh: bool = False,
+        incremental: bool = False,
+        priority: str = "interactive",
     ) -> OhlcvFetchResult:
-        """Fetch historical 1m (or 15s/30s) candles via Birdeye /defi/v3/ohlcv(/pair)."""
+        """Fetch historical & forming candles via Birdeye /defi/v3/ohlcv(/pair)."""
+        if interval not in BIRDEYE_TIMEFRAME_SECONDS:
+            return OhlcvFetchResult(
+                candles=[],
+                timeframe=interval,
+                source="unavailable",
+                error="unsupported_timeframe",
+                requested_limit=limit,
+            )
         if not address or not self.is_configured:
-            return OhlcvFetchResult(candles=[], timeframe=interval, source="unavailable", error="unconfigured")
-        cached = self.get_cached_ohlcv(address, interval=interval, limit=limit)
-        if cached is not None:
-            return cached
+            return OhlcvFetchResult(
+                candles=[],
+                timeframe=interval,
+                source="unavailable",
+                error="provider_unavailable",
+                requested_limit=limit,
+            )
 
-        key = f"ohlcv:{address}:{interval}:{limit}"
+        now = time.time()
+        cache_key = self._ohlcv_cache_key(address, is_pair=is_pair, interval=interval)
+        if not force_refresh and not incremental:
+            cached = self.get_cached_ohlcv(address, is_pair=is_pair, interval=interval, limit=limit, now_ts=now)
+            if cached is not None:
+                return cached
+        elif force_refresh:
+            # Protect against rapid manual double-clicks (< 3s) while keeping refresh responsive
+            recent = self._ohlcv_cache.get(cache_key)
+            if recent and (now - float(recent["fetched_at"])) < 3.0:
+                hit = self.get_cached_ohlcv(address, is_pair=is_pair, interval=interval, limit=limit, now_ts=now)
+                if hit is not None:
+                    return hit
+
+        dedup_key = f"ohlcv:{'pair' if is_pair else 'token'}:{address}:{interval}:{limit}:inc={int(incremental)}:f={int(force_refresh)}"
 
         async def _run() -> OhlcvFetchResult:
             prune_timestamped_cache(self._ohlcv_cache, max_entries=MAX_CACHE_ENTRIES, ttl_seconds=600.0)
             now_s = int(time.time())
-            step_s = {"1s": 1, "15s": 15, "30s": 30, "1m": 60, "5m": 300}.get(interval, 60)
+            step_s = BIRDEYE_TIMEFRAME_SECONDS[interval]
+            existing_entry = self._ohlcv_cache.get(cache_key)
+            fetch_limit = min(limit, 8) if (incremental and existing_entry and existing_entry.get("candles")) else limit
             path = "/defi/v3/ohlcv/pair" if is_pair else "/defi/v3/ohlcv"
             status, data, err = await self._get_json(
                 client,
@@ -540,33 +640,80 @@ class BirdeyeClient:
                 params={
                     "address": address,
                     "type": interval,
-                    "time_from": max(1, now_s - (limit + 2) * step_s),
+                    "time_from": max(1, now_s - (fetch_limit + 2) * step_s),
                     "time_to": now_s,
                 },
                 endpoint_key="ohlcv_v3",
                 label=f"ohlcv_v3:{address[:8]}:{interval}",
                 wait_for_budget=wait_for_budget,
+                priority=priority,
             )
             if status != 200 or data is None:
-                return OhlcvFetchResult(candles=[], timeframe=interval, source="unavailable", last_status=status, error=err)
+                mapped_err = "rate_limited" if (status == 429 or err == "rate_limit_or_backoff") else (
+                    "cu_budget_exhausted" if err == "cu_budget_exhausted" else (err or "provider_unavailable")
+                )
+                stale_hit = self.get_cached_ohlcv(
+                    address, is_pair=is_pair, interval=interval, limit=limit, allow_stale=True
+                )
+                if stale_hit is not None:
+                    stale_hit.error = mapped_err
+                    return stale_hit
+                return OhlcvFetchResult(
+                    candles=[],
+                    timeframe=interval,
+                    source="unavailable",
+                    last_status=status,
+                    error=mapped_err,
+                    requested_limit=limit,
+                )
+
             candles, parse_err = parse_birdeye_ohlcv_v3(data)
             if parse_err or not candles:
-                return OhlcvFetchResult(candles=[], timeframe=interval, source="unavailable", last_status=200, error=parse_err)
+                mapped_parse_err = "invalid_response" if parse_err != "empty_ohlcv" else "insufficient_candle_coverage"
+                stale_hit = self.get_cached_ohlcv(
+                    address, is_pair=is_pair, interval=interval, limit=limit, allow_stale=True
+                )
+                if stale_hit is not None:
+                    stale_hit.error = mapped_parse_err
+                    return stale_hit
+                return OhlcvFetchResult(
+                    candles=[],
+                    timeframe=interval,
+                    source="unavailable",
+                    last_status=200,
+                    error=mapped_parse_err,
+                    requested_limit=limit,
+                )
+
+            # Merge incrementally with existing cached history when applicable
+            merged_by_ts: dict[int, Candle] = {}
+            if incremental and existing_entry and existing_entry.get("candles"):
+                for c in existing_entry["candles"]:
+                    merged_by_ts[int(c.timestamp)] = c
+            for c in candles:
+                merged_by_ts[int(c.timestamp)] = c
+            merged_candles = [merged_by_ts[k] for k in sorted(merged_by_ts)][-max(limit, 120):]
+            effective_req_limit = max(
+                int(existing_entry.get("requested_limit") or 0) if (incremental and existing_entry) else 0,
+                limit,
+            )
+
             ok_ts = time.time()
-            self._ohlcv_cache[f"{address}:{interval}"] = {
-                "candles": candles,
+            self._ohlcv_cache[cache_key] = {
+                "candles": merged_candles,
                 "fetched_at": ok_ts,
-                "requested_limit": limit,
+                "requested_limit": effective_req_limit,
             }
             return OhlcvFetchResult(
-                candles=candles[-limit:] if len(candles) > limit else candles,
+                candles=merged_candles[-limit:] if len(merged_candles) > limit else merged_candles,
                 timeframe=interval,
                 source="birdeye_200",
                 last_status=200,
                 last_ok_at=ok_ts,
+                requested_limit=effective_req_limit,
             )
 
-        return await self._dedup_call(key, _run)
+        return await self._dedup_call(dedup_key, _run)
 
     def get_cached_pair_trades(self, pair_address: str, *, now_ts: Optional[float] = None) -> Optional[dict[str, Any]]:
         if not pair_address:
@@ -767,9 +914,14 @@ class BirdeyeClient:
         for key, item in ready[: max(0, int(limit_n))]:
             if self.is_backoff_active() or self._cu_hard_stopped:
                 break
+            if not self._can_spend_cu("ohlcv_v3", priority="background"):
+                self._background_enrichment_deferred += 1
+                break
             mint = item["mint"]
             pair = item["pair_address"]
-            ohlcv_res = await self.fetch_ohlcv_v3(client, pair, is_pair=True, interval="1m", limit=60)
+            ohlcv_res = await self.fetch_ohlcv_v3(
+                client, pair, is_pair=True, interval="1m", limit=60, priority="background"
+            )
             trades = await self.fetch_pair_trades(client, pair, limit=50)
             holders = await self.fetch_token_holders(client, mint, limit=10) if int(item.get("priority", 2)) <= 1 else None
             if snapshots is not None:
@@ -852,6 +1004,10 @@ class BirdeyeClient:
             "cu_hard_stopped": self._cu_hard_stopped,
             "budget_hard_stopped": self._cu_hard_stopped,
             "cu_by_endpoint": dict(self._cu_by_endpoint),
+            "cu_costs": dict(CU_COSTS),
+            "interactive_reserve_monthly_cu": self._interactive_reserve_monthly_cu(),
+            "interactive_reserve_daily_cu": self._interactive_reserve_daily_cu(),
+            "background_enrichment_deferred": self._background_enrichment_deferred,
             "enrichment_queue_depth": len(self._enrichment_queue),
             "ws_enabled": bool(self._config.BIRDEYE_WS_ENABLED),
             "ws_connected": self._ws_connected,

@@ -16,6 +16,22 @@ function fmtSignedPct(val: number): string {
   return `${val >= 0 ? "+" : ""}${val.toFixed(2)}%`;
 }
 
+function fmtUsd(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return "Unknown";
+  if (val < 0.0001) return `$${val.toExponential(2)}`;
+  if (val < 1) return `$${val.toFixed(6)}`;
+  return `$${val.toFixed(4)}`;
+}
+
+function fmtIsoTime(iso: string | null | undefined): string {
+  if (!iso) return "Unknown";
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return "Unknown";
+  }
+}
+
 export function PositionRiskGauge({ token, position }: PositionRiskGaugeProps) {
   const prot = position.protection;
   const protActive = prot != null && (prot.status === "ACTIVE" || prot.status === "PARTIALLY_FILLED");
@@ -49,27 +65,29 @@ export function PositionRiskGauge({ token, position }: PositionRiskGaugeProps) {
     .sort((a, b) => a.trigger_value - b.trigger_value);
   const primaryTpPct = tpTargets.length > 0 ? tpTargets[0].trigger_value : null;
 
-  // Compute live PnL % from freshest token price when available, falling back to portfolio snapshot
-  let livePnlPct: number | null =
+  // Authoritative backend PnL: net lifecycle PnL % when protection rules apply, otherwise backend unrealized PnL %
+  const backendNetPnlPct =
+    typeof position.net_lifecycle_pnl_pct === "number" && Number.isFinite(position.net_lifecycle_pnl_pct)
+      ? position.net_lifecycle_pnl_pct
+      : null;
+  const backendUnrealizedPct =
     typeof position.unrealized_pnl_pct === "number" && Number.isFinite(position.unrealized_pnl_pct)
       ? position.unrealized_pnl_pct
       : null;
+  const indicatorPnlPct = protActive ? (backendNetPnlPct ?? backendUnrealizedPct) : backendUnrealizedPct;
 
-  if (
-    typeof token.price_usd === "number" &&
-    token.price_usd > 0 &&
-    typeof position.entry_price_usd === "number" &&
-    position.entry_price_usd > 0
-  ) {
-    livePnlPct = ((token.price_usd - position.entry_price_usd) / position.entry_price_usd) * 100;
-  }
-
+  // Authoritative persisted backend high-water mark (never derived or inflated in the frontend)
   const peakPct =
     typeof prot?.peak_net_pnl_pct === "number" && Number.isFinite(prot.peak_net_pnl_pct)
-      ? Math.max(prot.peak_net_pnl_pct, livePnlPct ?? prot.peak_net_pnl_pct)
-      : livePnlPct != null && livePnlPct > 0
-        ? livePnlPct
-        : null;
+      ? prot.peak_net_pnl_pct
+      : null;
+  const peakPriceUsd =
+    typeof prot?.peak_price_usd === "number" && Number.isFinite(prot.peak_price_usd) && prot.peak_price_usd > 0
+      ? prot.peak_price_usd
+      : null;
+
+  const beArmed = Boolean(prot?.state?.breakeven_armed);
+  const ttpArmed = Boolean(prot?.state?.trailing_tp_armed);
 
   // Dynamic gauge bounds (default -15% to +25%, expanding cleanly if protection rules exceed range)
   const rawMin = Math.min(-15, hardStopPct != null ? hardStopPct - 5 : -15);
@@ -90,7 +108,7 @@ export function PositionRiskGauge({ token, position }: PositionRiskGaugeProps) {
   const beActivationPos = beActivationPct != null ? toPos(beActivationPct) : null;
   const tpThresholdPct = trailingTpActPct ?? primaryTpPct;
   const tpThresholdPos = tpThresholdPct != null ? toPos(tpThresholdPct) : null;
-  const livePos = livePnlPct != null ? toPos(livePnlPct) : zeroPos;
+  const livePos = indicatorPnlPct != null ? toPos(indicatorPnlPct) : zeroPos;
   const peakPos = peakPct != null ? toPos(peakPct) : null;
 
   // 5m Buy / Sell flow ratio
@@ -101,18 +119,17 @@ export function PositionRiskGauge({ token, position }: PositionRiskGaugeProps) {
   const sellSharePct = buySharePct != null ? 100 - buySharePct : null;
 
   const entrySol = position.remaining_cost_sol;
-  const liveSol =
-    livePnlPct != null
-      ? Math.max(0, entrySol * (1 + livePnlPct / 100))
-      : position.current_value_sol ?? null;
-  const peakSol = peakPct != null ? Math.max(0, entrySol * (1 + peakPct / 100)) : null;
+  const backendValSol =
+    typeof position.current_value_sol === "number" && Number.isFinite(position.current_value_sol)
+      ? position.current_value_sol
+      : null;
 
   const indicatorColor =
-    livePnlPct == null
-      ? "bg-slate-300"
-      : livePnlPct < -0.05
+    indicatorPnlPct == null
+      ? "bg-slate-400"
+      : indicatorPnlPct < -0.05
         ? "bg-rose-400 shadow-[0_0_10px_rgba(251,113,133,0.65)]"
-        : livePnlPct > 0.05
+        : indicatorPnlPct > 0.05
           ? "bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.65)]"
           : "bg-sky-300 shadow-[0_0_8px_rgba(125,211,252,0.55)]";
 
@@ -124,18 +141,21 @@ export function PositionRiskGauge({ token, position }: PositionRiskGaugeProps) {
           <span className="font-semibold tracking-wider text-slate-300">
             RISK GAUGE ({minPct}% to +{maxPct}%)
           </span>
-          {livePnlPct != null && (
+          {indicatorPnlPct != null ? (
             <span
               className={`font-semibold tabular-nums ${
-                livePnlPct > 0
+                indicatorPnlPct > 0
                   ? "text-emerald-400"
-                  : livePnlPct < 0
+                  : indicatorPnlPct < 0
                     ? "text-rose-400"
                     : "text-slate-300"
               }`}
+              title={protActive ? "Backend Net Lifecycle PnL %" : "Backend Unrealized PnL %"}
             >
-              {fmtSignedPct(livePnlPct)}
+              {fmtSignedPct(indicatorPnlPct)} {protActive ? "net" : "unrealized"}
             </span>
+          ) : (
+            <span className="text-slate-500">Valuation unknown</span>
           )}
         </div>
 
@@ -145,12 +165,14 @@ export function PositionRiskGauge({ token, position }: PositionRiskGaugeProps) {
           )}
           {beActivationPct != null && beProtectedPct != null && (
             <span className="text-cyan-300/90">
-              BE Shield: +{beActivationPct.toFixed(0)}% / +{beProtectedPct.toFixed(0)}%
+              BE: +{beActivationPct.toFixed(0)}% / +{beProtectedPct.toFixed(0)}%
+              {beArmed ? " (ARMED)" : ""}
             </span>
           )}
           {trailingTpActPct != null && trailingTpPullbackPct != null && (
             <span className="text-amber-300/90">
               Trailing TP: +{trailingTpActPct.toFixed(0)}% / -{trailingTpPullbackPct.toFixed(0)}%
+              {ttpArmed ? " (ARMED)" : ""}
             </span>
           )}
           {trailingTpActPct == null && primaryTpPct != null && (
@@ -167,55 +189,34 @@ export function PositionRiskGauge({ token, position }: PositionRiskGaugeProps) {
 
       {/* Horizontal Gauge Track */}
       <div className="relative h-3.5 w-full overflow-hidden rounded-full bg-[#131a2b] border border-slate-800/70">
-        {/* Hard-stop danger zone */}
         {hardStopPos != null && (
-          <div
-            className="absolute inset-y-0 left-0 bg-rose-500/25"
-            style={{ width: `${hardStopPos}%` }}
-          />
+          <div className="absolute inset-y-0 left-0 bg-rose-500/25" style={{ width: `${hardStopPos}%` }} />
         )}
 
-        {/* Break-even / profit build zone */}
         {beProtectedPos != null && tpThresholdPos != null && tpThresholdPos > beProtectedPos && (
           <div
             className="absolute inset-y-0 bg-cyan-500/20"
-            style={{
-              left: `${beProtectedPos}%`,
-              width: `${tpThresholdPos - beProtectedPos}%`,
-            }}
+            style={{ left: `${beProtectedPos}%`, width: `${tpThresholdPos - beProtectedPos}%` }}
           />
         )}
 
-        {/* Trailing TP / Take-Profit green zone */}
         {tpThresholdPos != null && (
-          <div
-            className="absolute inset-y-0 right-0 bg-emerald-500/20"
-            style={{ left: `${tpThresholdPos}%` }}
-          />
+          <div className="absolute inset-y-0 right-0 bg-emerald-500/20" style={{ left: `${tpThresholdPos}%` }} />
         )}
 
-        {/* Default subtle green/red tint when no rules are configured */}
         {hardStopPos == null && tpThresholdPos == null && (
           <>
-            <div
-              className="absolute inset-y-0 left-0 bg-rose-500/10"
-              style={{ width: `${zeroPos}%` }}
-            />
-            <div
-              className="absolute inset-y-0 right-0 bg-emerald-500/10"
-              style={{ left: `${zeroPos}%` }}
-            />
+            <div className="absolute inset-y-0 left-0 bg-rose-500/10" style={{ width: `${zeroPos}%` }} />
+            <div className="absolute inset-y-0 right-0 bg-emerald-500/10" style={{ left: `${zeroPos}%` }} />
           </>
         )}
 
-        {/* 0% Entry Baseline Marker */}
         <div
           className="absolute inset-y-0 w-px bg-slate-500/70"
           style={{ left: `${zeroPos}%` }}
           title="Entry (0%)"
         />
 
-        {/* Hard Stop Marker */}
         {hardStopPos != null && (
           <div
             className="absolute inset-y-0 w-0.5 bg-rose-500"
@@ -224,7 +225,6 @@ export function PositionRiskGauge({ token, position }: PositionRiskGaugeProps) {
           />
         )}
 
-        {/* BE Protected Floor Marker */}
         {beProtectedPos != null && (
           <div
             className="absolute inset-y-0 w-0.5 bg-cyan-400/90"
@@ -233,7 +233,6 @@ export function PositionRiskGauge({ token, position }: PositionRiskGaugeProps) {
           />
         )}
 
-        {/* BE Activation Marker */}
         {beActivationPos != null && (
           <div
             className="absolute inset-y-0 w-0.5 bg-cyan-400/70"
@@ -242,7 +241,6 @@ export function PositionRiskGauge({ token, position }: PositionRiskGaugeProps) {
           />
         )}
 
-        {/* Trailing TP / TP1 Marker */}
         {tpThresholdPos != null && (
           <div
             className="absolute inset-y-0 w-0.5 bg-amber-400"
@@ -255,39 +253,36 @@ export function PositionRiskGauge({ token, position }: PositionRiskGaugeProps) {
           />
         )}
 
-        {/* Peak PnL Marker */}
         {peakPos != null && (
           <div
-            className="absolute top-1/2 h-2.5 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-slate-300/75"
+            className="absolute top-1/2 h-2.5 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-slate-300/80"
             style={{ left: `${peakPos}%` }}
-            title={`Peak PnL: ${fmtSignedPct(peakPct!)}`}
+            title={`Persisted Peak Net PnL: ${fmtSignedPct(peakPct!)}`}
           />
         )}
 
-        {/* Live Current PnL Pill */}
         <div
           className={`absolute top-1/2 h-3.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-300 ${indicatorColor}`}
           style={{ left: `${clamp(livePos, 1.5, 98.5)}%` }}
-          title={livePnlPct != null ? `Live PnL: ${fmtSignedPct(livePnlPct)}` : "Live PnL unavailable"}
+          title={indicatorPnlPct != null ? `Backend PnL: ${fmtSignedPct(indicatorPnlPct)}` : "Valuation unavailable"}
         />
       </div>
 
       {/* Footer Row */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
         <div className="text-slate-400">
-          {peakSol != null && peakPct != null ? (
+          {backendValSol != null ? (
             <>
-              Peak SOL: <span className="text-slate-200">{peakSol.toFixed(4)} SOL</span>{" "}
-              <span className="text-slate-400">({fmtSignedPct(peakPct)})</span>
-            </>
-          ) : liveSol != null ? (
-            <>
-              Est. Val: <span className="text-slate-200">{liveSol.toFixed(4)} SOL</span>{" "}
-              <span className="text-slate-500">(Entry {entrySol.toFixed(4)})</span>
+              Backend Val: <span className="text-slate-200">{backendValSol.toFixed(4)} SOL</span>{" "}
+              <span className="text-slate-500">(Cost {entrySol.toFixed(4)})</span>
             </>
           ) : (
-            <>Entry: {entrySol.toFixed(4)} SOL</>
+            <>Cost: {entrySol.toFixed(4)} SOL · Val Unknown</>
           )}
+          <span className="ml-2 text-slate-500">
+            Peak Net: {peakPct != null ? fmtSignedPct(peakPct) : "Unknown"}
+            {peakPriceUsd != null ? ` @ ${fmtUsd(peakPriceUsd)}` : ""}
+          </span>
         </div>
 
         <div className="text-slate-400">
@@ -302,6 +297,11 @@ export function PositionRiskGauge({ token, position }: PositionRiskGaugeProps) {
             <span className="text-slate-500">No 5m trades</span>
           )}
         </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-500">
+        <span>Valuated: {fmtIsoTime(position.last_valuation_at)}</span>
+        {protActive && <span>Protection Eval: {fmtIsoTime(prot?.last_evaluated_at)}</span>}
       </div>
     </div>
   );

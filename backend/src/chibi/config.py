@@ -104,7 +104,8 @@ class TerminalConfig(BaseSettings):
     BIRDEYE_CU_HARD_STOP_PCT: float = Field(default=0.90, gt=0.0, le=1.0)
     BIRDEYE_MAX_CU_PER_DAY: int = Field(default=75_000, ge=1)
     BIRDEYE_MAX_CU_PER_MINUTE: int = Field(default=1_200, ge=1)
-    BIRDEYE_OHLCV_CACHE_SECONDS: float = Field(default=60.0, ge=1.0)
+    BIRDEYE_INTERACTIVE_RESERVE_PCT: float = Field(default=0.15, ge=0.0, le=0.5)
+    BIRDEYE_OHLCV_CACHE_SECONDS: float = Field(default=25.0, ge=1.0)
     BIRDEYE_TXS_CACHE_SECONDS: float = Field(default=45.0, ge=1.0)
     BIRDEYE_OVERVIEW_CACHE_SECONDS: float = Field(default=60.0, ge=1.0)
     BIRDEYE_HOLDER_CACHE_SECONDS: float = Field(default=180.0, ge=1.0)
@@ -115,14 +116,8 @@ class TerminalConfig(BaseSettings):
     # --- DexScreener ---
     DEXSCREENER_BASE_URL: str = "https://api.dexscreener.com"
 
-    # --- GeckoTerminal ---
-    GECKOTERMINAL_BASE_URL: str = "https://api.geckoterminal.com/api/v2"
-    GECKOTERMINAL_CACHE_SECONDS: float = Field(default=30.0, ge=1.0)
+    # --- OHLCV Provenance ---
     OHLCV_CACHE_SECONDS: float = Field(default=60.0, ge=1.0)
-    GECKOTERMINAL_RATE_LIMIT_MAX_REQUESTS: int = Field(default=20, ge=1, le=120)
-    GECKOTERMINAL_RATE_LIMIT_WINDOW_SECONDS: float = Field(default=60.0, ge=1.0)
-    GECKOTERMINAL_OHLCV_ENRICHMENT_QUEUE_MAX: int = Field(default=32, ge=1, le=256)
-    GECKOTERMINAL_BACKGROUND_ENRICH_PER_TICK: int = Field(default=2, ge=1, le=20)
 
     # --- Helius (read-only market/pool queries) ---
     HELIUS_API_KEY: str = ""

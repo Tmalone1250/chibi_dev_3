@@ -870,6 +870,13 @@ class TerminalDatabase:
             rows = self._conn.execute("SELECT mint FROM watchlist").fetchall()
             return {str(r[0]) for r in rows}
 
+    def get_open_position_mints(self) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT mint FROM paper_positions WHERE status = 'OPEN'"
+            ).fetchall()
+            return {str(r[0]) for r in rows if r[0]}
+
     # --- Recommendation Forward Outcomes (+1m, +5m, +15m, +30m) ---
 
     _UPSERT_OUTCOME_SQL = """

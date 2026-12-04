@@ -65,6 +65,26 @@ def _append_warning(warnings: list[dict[str, Any]], code: str, detail: str, now_
         del warnings[:-25]
 
 
+def _extract_provider_observation_ts(pair: dict[str, Any]) -> Optional[float]:
+    """Extract an explicit provider observation epoch timestamp (seconds) if present; never fabricate."""
+    for key in ("updatedAt", "lastUpdatedAt", "priceUpdatedAt", "observedAt"):
+        raw = pair.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, (int, float)) and math.isfinite(raw) and raw > 0:
+            val = float(raw)
+            return val / 1000.0 if val > 1e12 else val
+        if isinstance(raw, str) and raw.strip():
+            try:
+                dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                pass
+    return None
+
+
 def compute_net_lifecycle_pnl_pct(
     pos: dict[str, Any],
     *,
@@ -97,6 +117,7 @@ def evaluate_protection_plan(
     price_source: Optional[str],
     config: TerminalConfig,
     is_historical_replay: bool = False,
+    freshness_meta: Optional[dict[str, Any]] = None,
     now_dt: Optional[datetime] = None,
 ) -> Optional[ProtectionTrigger]:
     """Deterministically evaluate a persisted user-authorized protection plan.
@@ -121,6 +142,8 @@ def evaluate_protection_plan(
 
     cfg = ProtectionConfig.model_validate(plan.get("config") or {})
     state = dict(plan.get("state") or {})
+    if freshness_meta is not None:
+        state["last_freshness"] = dict(freshness_meta)
     warnings = list(plan.get("warnings") or [])
     prev_peak_px = plan.get("peak_price_usd")
     prev_peak_net = plan.get("peak_net_pnl_pct")
@@ -167,10 +190,12 @@ def evaluate_protection_plan(
 
     if observation_age_seconds is None or observation_age_seconds > float(config.PROTECTION_MAX_MARKET_DATA_AGE_SECONDS):
         detail = (
-            "Provider observation age is unknown."
+            "Market observation age is UNKNOWN (provider response lacks a verifiable observation timestamp); protective execution blocked."
             if observation_age_seconds is None
             else f"Market observation age {observation_age_seconds:.1f}s exceeds {config.PROTECTION_MAX_MARKET_DATA_AGE_SECONDS:.0f}s limit."
         )
+        if "last_freshness" in state and isinstance(state["last_freshness"], dict):
+            state["last_freshness"]["freshness_status"] = "UNKNOWN" if observation_age_seconds is None else "STALE"
         _append_warning(warnings, "STALE_OR_UNKNOWN_FRESHNESS", detail, now_iso)
         repo.save_protection_runtime_state(
             protection_id=plan["protection_id"],
@@ -497,8 +522,27 @@ class PositionProtectionMonitor:
 
                 plan = self._repo.get_protection_for_position(str(pos["position_id"]))
                 if plan and plan["status"] in ("ACTIVE", "PARTIALLY_FILLED"):
-                    # Only treat observation age as known when we have a live 200 valuation with verified SOL value
-                    obs_age_s: Optional[float] = round(fetch_elapsed, 2) if val_lamports is not None else None
+                    local_receipt_ts = time.time()
+                    provider_obs_ts = _extract_provider_observation_ts(pair) if val_lamports is not None else None
+                    obs_age_s: Optional[float] = (
+                        round(max(0.0, local_receipt_ts - provider_obs_ts), 2)
+                        if (provider_obs_ts is not None and val_lamports is not None)
+                        else None
+                    )
+                    freshness_status = (
+                        "UNKNOWN"
+                        if obs_age_s is None
+                        else ("STALE" if obs_age_s > float(self._config.PROTECTION_MAX_MARKET_DATA_AGE_SECONDS) else "VERIFIED")
+                    )
+                    freshness_meta = {
+                        "provider_observation_ts": provider_obs_ts,
+                        "local_receipt_ts": round(local_receipt_ts, 3),
+                        "request_duration_seconds": round(fetch_elapsed, 3),
+                        "cache_age_seconds": 0.0,
+                        "actual_observation_age_seconds": obs_age_s,
+                        "freshness_status": freshness_status,
+                        "market_data_provenance": price_source,
+                    }
                     trigger = evaluate_protection_plan(
                         repo=self._repo,
                         pos=pos,
@@ -509,6 +553,7 @@ class PositionProtectionMonitor:
                         observation_age_seconds=obs_age_s,
                         price_source=price_source,
                         config=self._config,
+                        freshness_meta=freshness_meta,
                         now_dt=now_dt,
                     )
                     if trigger is not None:

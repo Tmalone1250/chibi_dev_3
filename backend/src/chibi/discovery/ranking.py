@@ -156,7 +156,7 @@ def rank_candidate(
             recency_pts += 3.0
     else:
         missing_data.append("pair_age_missing")
-    if cand.is_new_discovery or cand.discovery_source in ("GECKO_NEW_POOLS", "BIRDEYE_NEW_LISTINGS"):
+    if cand.is_new_discovery or cand.discovery_source == "BIRDEYE_NEW_LISTINGS":
         recency_pts += 4.0
     if len(cand.discovery_sources) >= 2:
         recency_pts += 2.0

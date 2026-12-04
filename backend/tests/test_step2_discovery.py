@@ -14,7 +14,6 @@ from fastapi.testclient import TestClient
 from chibi.api.app import create_app
 from chibi.clients.birdeye import BirdeyeClient
 from chibi.clients.dexscreener import pair_to_candidate
-from chibi.clients.geckoterminal import GeckoTerminalClient
 from chibi.clients.helius import HeliusClient
 from chibi.clients.jupiter import JupiterClient
 from chibi.config import TerminalConfig, validate_isolated_db_path
@@ -91,8 +90,8 @@ def test_ranking_prefers_early_expansion_and_flags_stale_and_missing_data() -> N
         price_change_5m_pct=9.5,
         price_change_1h_pct=18.0,
         pair_age_seconds=900.0,
-        discovery_source="GECKO_NEW_POOLS",
-        discovery_sources=["GECKO_NEW_POOLS", "DEXSCREENER"],
+        discovery_source="BIRDEYE_NEW_LISTINGS",
+        discovery_sources=["BIRDEYE_NEW_LISTINGS", "DEXSCREENER"],
         is_new_discovery=True,
         observed_at=fresh_iso,
     )
@@ -293,7 +292,7 @@ async def test_pipeline_deduplicates_sources_and_persists_recommendations(tmp_pa
     cfg = TerminalConfig(
         _env_file=None,  # type: ignore[call-arg]
         TERMINAL_DUCKDB_PATH=str(tmp_path / "pipeline.duckdb"),
-        BIRDEYE_API_KEY="",
+        BIRDEYE_API_KEY="birdeye-test-key",
         JUPITER_API_KEY="",
     )
     db = TerminalDatabase(db_path=cfg.TERMINAL_DUCKDB_PATH)
@@ -306,10 +305,10 @@ async def test_pipeline_deduplicates_sources_and_persists_recommendations(tmp_pa
                 200,
                 json=[{"chainId": "solana", "tokenAddress": MINT_A, "totalAmount": 100}],
             )
-        if "geckoterminal.com" in url and ("trending_pools" in url or "new_pools" in url):
+        if "birdeye.so" in url and "new_listing" in url:
             return httpx.Response(
                 200,
-                json={"data": [], "included": [{"attributes": {"address": MINT_A}}]},
+                json={"data": {"items": [{"address": MINT_A}]}},
             )
         if "/tokens/v1/solana/" in url:
             return httpx.Response(
@@ -341,7 +340,6 @@ async def test_pipeline_deduplicates_sources_and_persists_recommendations(tmp_pa
             config=cfg,
             db=db,
             birdeye=BirdeyeClient(cfg),
-            gecko=GeckoTerminalClient(cfg),
             helius=HeliusClient(cfg),
             jupiter=JupiterClient(cfg),
             health_tracker=tracker,
@@ -354,9 +352,9 @@ async def test_pipeline_deduplicates_sources_and_persists_recommendations(tmp_pa
         recs = pipeline.get_recommended(limit=10)
         assert len(recs) == 1
         assert recs[0].mint == MINT_A
-        # Deduplicated across DexScreener + GeckoTerminal sources
+        # Deduplicated across DexScreener + Birdeye sources
         assert "DEXSCREENER" in recs[0].discovery_sources
-        assert "GECKO_TRENDING" in recs[0].discovery_sources
+        assert "BIRDEYE_NEW_LISTINGS" in recs[0].discovery_sources
         assert len(db.list_recommendations(mint=MINT_A)) == 1
         assert len(db.list_outcomes(mint=MINT_A)) == 1
     db.close()

@@ -22,7 +22,6 @@ from chibi import __version__
 from chibi.api.discovery import build_discovery_router
 from chibi.api.trading import build_trading_router
 from chibi.clients.birdeye import BirdeyeClient
-from chibi.clients.geckoterminal import GeckoTerminalClient
 from chibi.clients.helius import HeliusClient
 from chibi.clients.jupiter import JupiterClient
 from chibi.config import TerminalConfig, load_config
@@ -50,7 +49,6 @@ def create_app(
     db: Optional[TerminalDatabase] = None,
     http_client: Optional[httpx.AsyncClient] = None,
     birdeye: Optional[BirdeyeClient] = None,
-    gecko: Optional[GeckoTerminalClient] = None,
     helius: Optional[HeliusClient] = None,
     jupiter: Optional[JupiterClient] = None,
     enable_background_workers: Optional[bool] = None,
@@ -68,7 +66,6 @@ def create_app(
     shared_http: dict[str, Optional[httpx.AsyncClient]] = {"client": http_client}
 
     birdeye_client = birdeye or BirdeyeClient(cfg, budget_store=database)
-    gecko_client = gecko or GeckoTerminalClient(cfg)
     helius_client = helius or HeliusClient(cfg)
     jupiter_client = jupiter or JupiterClient(cfg)
     health_tracker = ProviderHealthTracker()
@@ -77,7 +74,6 @@ def create_app(
         config=cfg,
         db=database,
         birdeye=birdeye_client,
-        gecko=gecko_client,
         helius=helius_client,
         jupiter=jupiter_client,
         health_tracker=health_tracker,
@@ -222,7 +218,6 @@ def create_app(
     app.state.config = cfg
     app.state.db = database
     app.state.birdeye = birdeye_client
-    app.state.gecko = gecko_client
     app.state.helius = helius_client
     app.state.jupiter = jupiter_client
     app.state.health_tracker = health_tracker
@@ -255,7 +250,6 @@ def create_app(
     def providers_health() -> ProvidersHealthResponse:
         db_health = DatabaseHealth(**database.health_check())
         birdeye_snap = birdeye_client.get_telemetry_snapshot()
-        gecko_snap = gecko_client.get_telemetry_snapshot()
         jupiter_snap = jupiter_client.get_telemetry_snapshot()
 
         birdeye_budget_exhausted = bool(birdeye_snap.get("budget_hard_stopped", False))
@@ -279,15 +273,6 @@ def create_app(
                 backoff_active=False,
                 capabilities=["token_pairs", "pair_lookup", "boosts_profiles", "search"],
                 telemetry={},
-            ),
-            health_tracker.build_status(
-                name="geckoterminal",
-                configured=bool(cfg.GECKOTERMINAL_BASE_URL.strip()),
-                requires_api_key=False,
-                base_url=cfg.GECKOTERMINAL_BASE_URL,
-                backoff_active=gecko_client.is_backoff_active(),
-                capabilities=["ohlcv", "trending_pools", "new_pools"],
-                telemetry=gecko_snap,
             ),
             health_tracker.build_status(
                 name="helius",

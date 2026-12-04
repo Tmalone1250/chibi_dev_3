@@ -1,7 +1,7 @@
 """Asynchronous Step 2 Discovery & Market Intelligence Pipeline (Read-Only, Zero Trading Authority).
 
 Discovers, deduplicates, enriches, ranks, and monitors Solana token candidates using
-the retained DexScreener, Jupiter, GeckoTerminal, Birdeye, RugCheck, and Helius clients.
+the retained DexScreener, Jupiter, Birdeye, RugCheck, and Helius clients.
 Does NOT generate PendingOrders, run LangGraph workflows, or execute transactions.
 """
 
@@ -24,10 +24,10 @@ from chibi.clients.dexscreener import (
     search_dexscreener_pairs,
     select_best_solana_pair,
 )
-from chibi.clients.geckoterminal import (
-    GeckoTerminalClient,
+from chibi.clients.ohlcv import (
     evaluate_ohlcv_provenance,
     normalize_and_filter_candles,
+    prepare_visual_candles,
 )
 from chibi.clients.helius import HeliusClient, parse_helius_swap_event
 from chibi.clients.jupiter import IGNORED_MAJOR_MINTS, JupiterClient
@@ -80,7 +80,6 @@ class DiscoveryPipeline:
         config: TerminalConfig,
         db: Any,
         birdeye: BirdeyeClient,
-        gecko: GeckoTerminalClient,
         helius: HeliusClient,
         jupiter: JupiterClient,
         health_tracker: ProviderHealthTracker,
@@ -91,7 +90,6 @@ class DiscoveryPipeline:
         self._config = config
         self._db = db
         self._birdeye = birdeye
-        self._gecko = gecko
         self._helius = helius
         self._jupiter = jupiter
         self._health = health_tracker
@@ -153,7 +151,6 @@ class DiscoveryPipeline:
             watchlist_count=len(wl),
             active_outcome_tracks=self._outcomes.active_count,
             birdeye_queue_depth=len(getattr(self._birdeye, "_enrichment_queue", [])),
-            gecko_queue_depth=len(getattr(self._gecko, "_enrichment_queue", [])),
             trading_authority=False,
         )
 
@@ -214,23 +211,6 @@ class DiscoveryPipeline:
                 except Exception as exc:
                     self._health.record_error("jupiter", detail=str(exc))
 
-            async def _fetch_gecko() -> None:
-                try:
-                    trending = await self._gecko.fetch_trending_mints(http_client)
-                    new_pools = await self._gecko.fetch_new_pools_mints(http_client)
-                    source_counts["geckoterminal_trending"] = len(trending)
-                    source_counts["geckoterminal_new"] = len(new_pools)
-                    if trending or new_pools:
-                        self._health.record_success("geckoterminal")
-                    elif self._gecko.is_backoff_active():
-                        self._health.record_rate_limit("geckoterminal", detail="GeckoTerminal HTTP 429")
-                    for m in trending:
-                        _register(m, "GECKO_TRENDING")
-                    for m in new_pools:
-                        _register(m, "GECKO_NEW_POOLS", is_new_src=True)
-                except Exception as exc:
-                    self._health.record_error("geckoterminal", detail=str(exc))
-
             async def _fetch_birdeye() -> None:
                 if not self._birdeye.is_configured:
                     source_counts["birdeye_new_listings"] = 0
@@ -254,15 +234,28 @@ class DiscoveryPipeline:
                     self._health.record_error("birdeye", detail=str(exc))
 
             try:
-                await asyncio.gather(_fetch_dex(), _fetch_jup(), _fetch_gecko(), _fetch_birdeye())
+                await asyncio.gather(_fetch_dex(), _fetch_jup(), _fetch_birdeye())
 
-                # Include watchlist mints so watched tokens stay fresh
-                watchlist_mints = await asyncio.to_thread(self._db.get_watchlist_mints)
+                # Include watchlist and open-position mints so active tokens stay synchronized
+                watchlist_mints, open_position_mints = await asyncio.to_thread(
+                    lambda: (self._db.get_watchlist_mints(), self._db.get_open_position_mints())
+                )
+                priority_mints: list[str] = []
+                for pm in open_position_mints:
+                    if is_valid_pubkey(pm):
+                        if pm not in mint_sources:
+                            mint_sources[pm] = ["POSITION"]
+                        priority_mints.append(pm)
                 for wm in watchlist_mints:
-                    if is_valid_pubkey(wm) and wm not in mint_sources:
-                        mint_sources[wm] = ["WATCHLIST"]
+                    if is_valid_pubkey(wm):
+                        if wm not in mint_sources:
+                            mint_sources[wm] = ["WATCHLIST"]
+                        if wm not in priority_mints:
+                            priority_mints.append(wm)
 
-                all_mints = list(mint_sources.keys())[: self._config.DISCOVERY_MAX_CANDIDATES]
+                max_cands = self._config.DISCOVERY_MAX_CANDIDATES
+                remaining_mints = [m for m in mint_sources.keys() if m not in set(priority_mints)]
+                all_mints = (priority_mints + remaining_mints)[:max_cands]
                 if not all_mints:
                     self._cycle_count += 1
                     self._last_cycle_at = now_iso
@@ -333,16 +326,12 @@ class DiscoveryPipeline:
                     if is_valid_pool_address(c.pair_address, c.mint):
                         if self._birdeye.is_configured:
                             self._birdeye.enqueue_enrichment(c.mint, c.pair_address)
-                        self._gecko.enqueue_ohlcv_enrichment(c.pair_address, aggregate=5)
 
                 # Process bounded ticks of enrichment queues without blocking
                 if self._birdeye.is_configured:
                     be_done = await self._birdeye.process_enrichment_queue(http_client, snapshots=self._snapshots)
                     if be_done > 0:
                         self._health.record_success("birdeye")
-                gecko_done = await self._gecko.process_enrichment_queue(http_client)
-                if gecko_done > 0:
-                    self._health.record_success("geckoterminal")
 
                 # 4. Non-executing safety intelligence for top candidates (TTL cached)
                 safety_targets = [c for c in top_for_enrich[:MAX_SAFETY_CHECKS_PER_CYCLE]]
@@ -534,7 +523,7 @@ class DiscoveryPipeline:
             x
             for x in items
             if x.is_new_discovery
-            or x.discovery_source in ("GECKO_NEW_POOLS", "BIRDEYE_NEW_LISTINGS")
+            or x.discovery_source == "BIRDEYE_NEW_LISTINGS"
             or (x.pair_age_seconds is not None and x.pair_age_seconds <= 21600.0)
         ]
         target = new_items if new_items else items
@@ -685,6 +674,19 @@ class DiscoveryPipeline:
             primary_src = prev_sources[0] if prev_sources else "DIRECT_LOOKUP"
             cand = pair_to_candidate(pair, discovery_source=primary_src, now_ts=now_ts)
             cand.discovery_sources = prev_sources or [primary_src]
+            if is_valid_pool_address(cand.pair_address, cand.mint):
+                self._snapshots.record(
+                    cand.mint,
+                    pair_address=cand.pair_address,
+                    price_usd=cand.price_usd,
+                    market_cap_usd=cand.market_cap_usd,
+                    liquidity_usd=cand.liquidity_usd,
+                    volume_1h_usd=cand.volume_1h_usd,
+                    volume_5m_usd=cand.volume_5m_usd,
+                    buys_5m=cand.buys_5m,
+                    sells_5m=cand.sells_5m,
+                    ts=now_ts,
+                )
             safety_report = await self._safety.evaluate(http_client, cleaned)
             ms_summary = self._snapshots.summarize(
                 cand.mint,
@@ -755,9 +757,22 @@ class DiscoveryPipeline:
         mint: str,
         timeframe: str = "5m",
         pair_address: Optional[str] = None,
+        force_refresh: bool = False,
+        incremental: bool = False,
     ) -> OhlcvResponse:
         """Fetch validated OHLCV candles with single-flight deduplication and non-blocking rate-limit fallback."""
-        tf = timeframe if timeframe in ("1m", "5m", "15m") else "5m"
+        tf = timeframe.strip()
+        if tf not in ("1m", "5m", "15m"):
+            return OhlcvResponse(
+                mint=mint,
+                pair_address=(pair_address or "").strip(),
+                timeframe=tf or "unknown",
+                provider="birdeye",
+                source="unavailable",
+                stale=True,
+                error="unsupported_timeframe",
+                candles=[],
+            )
         resolved_pair = (pair_address or "").strip()
         if not resolved_pair:
             obs = await asyncio.to_thread(self._db.get_token_observation, mint)
@@ -776,13 +791,20 @@ class DiscoveryPipeline:
                 candles=[],
             )
 
-        inflight_key = f"{mint}:{resolved_pair}:{tf}"
+        inflight_key = f"{mint}:{resolved_pair}:{tf}:inc={int(incremental)}:f={int(force_refresh)}"
         existing_task = self._ohlcv_inflight.get(inflight_key)
         if existing_task is not None and not existing_task.done():
             return await asyncio.shield(existing_task)
 
         task = asyncio.create_task(
-            self._fetch_ohlcv_uncached(http_client, mint=mint, resolved_pair=resolved_pair, tf=tf)
+            self._fetch_ohlcv_uncached(
+                http_client,
+                mint=mint,
+                resolved_pair=resolved_pair,
+                tf=tf,
+                force_refresh=force_refresh,
+                incremental=incremental,
+            )
         )
         self._ohlcv_inflight[inflight_key] = task
         try:
@@ -798,92 +820,108 @@ class DiscoveryPipeline:
         mint: str,
         resolved_pair: str,
         tf: str,
+        force_refresh: bool = False,
+        incremental: bool = False,
     ) -> OhlcvResponse:
         now_ts = time.time()
         agg = {"1m": 1, "5m": 5, "15m": 15}[tf]
         bar_seconds = agg * 60
+        expected_candles = 60
 
-        # 1. Try Birdeye OHLCV v3 when configured and within CU budget
-        if self._birdeye.is_configured:
-            be_res = await self._birdeye.fetch_ohlcv_v3(
-                http_client,
-                resolved_pair,
-                is_pair=True,
-                interval=tf,
-                limit=60,
+        # Birdeye OHLCV v3 (primary & sole OHLCV provider)
+        if not self._birdeye.is_configured:
+            return OhlcvResponse(
+                mint=mint,
+                pair_address=resolved_pair,
+                timeframe=tf,
+                provider="birdeye",
+                source="unavailable",
+                stale=True,
+                expected_candles=expected_candles,
+                returned_candles=0,
+                error="provider_unavailable",
+                candles=[],
             )
-            if be_res.candles:
-                self._health.record_success("birdeye")
-                normalized = normalize_and_filter_candles(
-                    be_res.candles, bar_seconds=bar_seconds, decision_ts=now_ts
-                )
-                age = round(max(0.0, now_ts - be_res.last_ok_at), 1) if be_res.last_ok_at else None
-                return OhlcvResponse(
-                    mint=mint,
-                    pair_address=resolved_pair,
-                    timeframe=tf,
-                    provider="birdeye",
-                    source=be_res.source,
-                    stale=be_res.source not in ("network_200", "cache_fresh", "birdeye_200", "birdeye_cache_fresh"),
-                    data_age_seconds=age,
-                    error=be_res.error,
-                    candles=[
-                        OhlcvCandle(
-                            timestamp=c.timestamp,
-                            open=c.open,
-                            high=c.high,
-                            low=c.low,
-                            close=c.close,
-                            volume=c.volume,
-                        )
-                        for c in normalized
-                    ],
-                )
-            if self._birdeye.is_backoff_active():
-                self._health.record_rate_limit("birdeye", detail="Birdeye OHLCV backoff or CU limit")
 
-        # 2. Fallback to GeckoTerminal OHLCV (wait_for_budget=False so 429/rate-limits never hang requests)
-        gt_res = await self._gecko.fetch_ohlcv(
+        be_res = await self._birdeye.fetch_ohlcv_v3(
             http_client,
             resolved_pair,
-            aggregate=agg,
-            limit=60,
-            wait_for_budget=False,
+            is_pair=True,
+            interval=tf,
+            limit=expected_candles,
+            force_refresh=force_refresh,
+            incremental=incremental,
+            priority="interactive",
         )
-        if gt_res.candles:
-            self._health.record_success("geckoterminal")
-        elif self._gecko.is_backoff_active():
-            self._health.record_rate_limit("geckoterminal", detail="GeckoTerminal OHLCV HTTP 429")
-        elif gt_res.error:
-            self._health.record_error("geckoterminal", detail=gt_res.error, status_code=gt_res.last_status or None)
+        if be_res.candles:
+            if be_res.source == "birdeye_200":
+                self._health.record_success("birdeye")
+            elif be_res.error == "rate_limited" or self._birdeye.is_backoff_active():
+                self._health.record_rate_limit("birdeye", detail="Birdeye OHLCV rate limited")
 
-        normalized = normalize_and_filter_candles(
-            gt_res.candles, bar_seconds=bar_seconds, decision_ts=now_ts
-        )
-        eligible, prov_reason = evaluate_ohlcv_provenance(
-            gt_res,
-            max_cache_age_seconds=self._config.OHLCV_CACHE_SECONDS,
-            now_ts=now_ts,
-        )
-        age = round(max(0.0, now_ts - gt_res.last_ok_at), 1) if gt_res.last_ok_at else None
+            visual = prepare_visual_candles(
+                be_res.candles, bar_seconds=bar_seconds, now_ts=now_ts
+            )
+            eligible, prov_reason = evaluate_ohlcv_provenance(
+                be_res,
+                max_cache_age_seconds=self._config.OHLCV_CACHE_SECONDS,
+                now_ts=now_ts,
+            )
+            age = round(max(0.0, now_ts - be_res.last_ok_at), 1) if be_res.last_ok_at else None
+            fetched_iso = (
+                datetime.fromtimestamp(be_res.last_ok_at, tz=timezone.utc).isoformat()
+                if be_res.last_ok_at is not None
+                else None
+            )
+            latest_ts = int(visual[-1].timestamp) if visual else None
+            has_forming = any(c.state == "FORMING" for c in visual)
+            err_msg = be_res.error or (None if eligible else prov_reason)
+            if not visual and not err_msg:
+                err_msg = "insufficient_candle_coverage"
+            return OhlcvResponse(
+                mint=mint,
+                pair_address=resolved_pair,
+                timeframe=tf,
+                provider="birdeye",
+                source=be_res.source,
+                stale=(not eligible) or (len(visual) == 0),
+                data_age_seconds=age,
+                fetched_at=fetched_iso,
+                latest_candle_at=latest_ts,
+                has_forming_candle=has_forming,
+                expected_candles=expected_candles,
+                returned_candles=len(visual),
+                error=err_msg,
+                candles=[
+                    OhlcvCandle(
+                        timestamp=c.timestamp,
+                        open=c.open,
+                        high=c.high,
+                        low=c.low,
+                        close=c.close,
+                        volume=c.volume,
+                        state=c.state,
+                    )
+                    for c in visual
+                ],
+            )
+
+        if be_res.error == "rate_limited" or self._birdeye.is_backoff_active():
+            self._health.record_rate_limit("birdeye", detail="Birdeye OHLCV rate limited")
+        elif be_res.error and be_res.error not in ("insufficient_candle_coverage", "cu_budget_exhausted", "unsupported_timeframe"):
+            self._health.record_error("birdeye", detail=be_res.error, status_code=be_res.last_status or None)
+
+        age = round(max(0.0, now_ts - be_res.last_ok_at), 1) if be_res.last_ok_at else None
         return OhlcvResponse(
             mint=mint,
             pair_address=resolved_pair,
             timeframe=tf,
-            provider="geckoterminal",
-            source=gt_res.source,
-            stale=not eligible,
+            provider="birdeye",
+            source=be_res.source,
+            stale=True,
             data_age_seconds=age,
-            error=gt_res.error or (None if eligible else prov_reason),
-            candles=[
-                OhlcvCandle(
-                    timestamp=c.timestamp,
-                    open=c.open,
-                    high=c.high,
-                    low=c.low,
-                    close=c.close,
-                    volume=c.volume,
-                )
-                for c in normalized
-            ],
+            expected_candles=expected_candles,
+            returned_candles=0,
+            error=be_res.error or "provider_unavailable",
+            candles=[],
         )
