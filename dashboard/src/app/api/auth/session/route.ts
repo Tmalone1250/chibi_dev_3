@@ -20,6 +20,11 @@ export async function GET() {
   );
 }
 
+function isHttpsRequest(request: NextRequest): boolean {
+  const proto = request.headers.get("x-forwarded-proto") || request.nextUrl.protocol.replace(":", "");
+  return proto.toLowerCase() === "https";
+}
+
 export async function POST(request: NextRequest) {
   if (!isOperatorAuthConfigured()) {
     return NextResponse.json(
@@ -43,19 +48,19 @@ export async function POST(request: NextRequest) {
   res.cookies.set(OPERATOR_COOKIE_NAME, deriveSessionCookieValue(token), {
     httpOnly: true,
     sameSite: "strict",
-    secure: process.env.NODE_ENV === "production",
+    secure: isHttpsRequest(request),
     path: "/",
     maxAge: 60 * 60 * 12,
   });
   return res;
 }
 
-export async function DELETE() {
+export async function DELETE(request: NextRequest) {
   const res = NextResponse.json({ authenticated: false });
   res.cookies.set(OPERATOR_COOKIE_NAME, "", {
     httpOnly: true,
     sameSite: "strict",
-    secure: process.env.NODE_ENV === "production",
+    secure: isHttpsRequest(request),
     path: "/",
     maxAge: 0,
   });

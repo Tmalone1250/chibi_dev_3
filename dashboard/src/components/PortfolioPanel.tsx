@@ -1,13 +1,12 @@
 "use client";
 
 import { useState } from "react";
-import { Shield, Lock } from "lucide-react";
+import { Lock, Shield } from "lucide-react";
 import { ProtectionManager } from "@/components/ProtectionManager";
 import type {
   PaperPositionRecord,
   PaperTradeRecord,
   PortfolioResponse,
-  PriceAlertRecord,
   ProtectionPresetRecord,
 } from "@/lib/trading-types";
 
@@ -16,7 +15,7 @@ interface PortfolioPanelProps {
   portfolio: PortfolioResponse | null;
   trades: PaperTradeRecord[];
   presets: ProtectionPresetRecord[];
-  alerts: PriceAlertRecord[];
+  onRequestUnlock: () => void;
   onRefresh: () => Promise<void>;
   onSelectMint: (mint: string) => void;
 }
@@ -26,7 +25,7 @@ export function PortfolioPanel({
   portfolio,
   trades,
   presets,
-  alerts,
+  onRequestUnlock,
   onRefresh,
   onSelectMint,
 }: PortfolioPanelProps) {
@@ -74,54 +73,78 @@ export function PortfolioPanel({
 
   if (!authenticated) {
     return (
-      <div className="rounded-xl border border-slate-800 bg-[#0b1222] p-8 text-center space-y-2">
-        <Lock className="mx-auto h-6 w-6 text-amber-300" />
+      <div className="rounded-2xl border border-slate-800/80 bg-[#0c1220] p-8 text-center space-y-3">
+        <Lock className="mx-auto h-7 w-7 text-amber-300" />
         <div className="text-sm font-semibold text-slate-100">Paper Portfolio Locked</div>
-        <p className="text-xs text-slate-400">
-          Unlock your operator session in the top bar to view paper SOL balance, open positions, protections, and trade history.
+        <p className="mx-auto max-w-md text-xs text-slate-400">
+          Unlock your operator session to view your paper SOL balance, open holdings, active protections, and transaction history.
         </p>
+        <button
+          type="button"
+          onClick={onRequestUnlock}
+          className="rounded-lg bg-amber-500/20 px-4 py-2 text-xs font-semibold text-amber-200 ring-1 ring-amber-500/40 hover:bg-amber-500/30"
+        >
+          Unlock Operator Session
+        </button>
       </div>
     );
   }
 
   const acc = portfolio?.account;
+  const totalEquity =
+    acc && acc.estimated_open_value_sol != null
+      ? acc.sol_balance + acc.estimated_open_value_sol
+      : null;
 
   return (
     <div className="space-y-5">
       {err && (
-        <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-4 py-2 text-xs text-rose-200">
+        <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200">
           {err}
         </div>
       )}
 
+      {/* Portfolio Summary Strip */}
       {acc && (
-        <div className="grid gap-3 sm:grid-cols-4">
-          <div className="rounded-xl border border-amber-500/30 bg-[#0b1222] p-4">
-            <div className="text-[11px] text-amber-300">PAPER SOL Balance</div>
-            <div className="mt-1 text-xl font-semibold text-slate-100">{acc.sol_balance.toFixed(4)} SOL</div>
-            <div className="text-[11px] text-slate-500">Initial: {acc.initial_sol.toFixed(2)} SOL</div>
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="rounded-2xl border border-amber-500/25 bg-[#0c1220] p-4">
+            <div className="text-[11px] font-medium text-amber-300">Paper SOL Balance</div>
+            <div className="mt-1 text-xl font-bold text-slate-50 tabular-nums">
+              {acc.sol_balance.toFixed(4)} <span className="text-xs font-normal text-slate-400">SOL</span>
+            </div>
+            <div className="text-[11px] text-slate-500 tabular-nums">Initial {acc.initial_sol.toFixed(2)} SOL</div>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-[#0b1222] p-4">
-            <div className="text-[11px] text-slate-400">Open Cost Basis</div>
-            <div className="mt-1 text-xl font-semibold text-slate-100">{acc.total_open_cost_sol.toFixed(4)} SOL</div>
-            <div className="text-[11px] text-slate-500">{acc.open_positions_count} open positions</div>
+          <div className="rounded-2xl border border-slate-800/80 bg-[#0c1220] p-4">
+            <div className="text-[11px] text-slate-400">Total Valuation</div>
+            <div className="mt-1 text-xl font-bold text-slate-50 tabular-nums">
+              {totalEquity != null ? `${totalEquity.toFixed(4)} SOL` : "Partial"}
+            </div>
+            <div className="text-[11px] text-slate-500 tabular-nums">
+              Open Cost {acc.total_open_cost_sol.toFixed(4)} SOL
+            </div>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-[#0b1222] p-4">
-            <div className="text-[11px] text-slate-400">Est. Unrealized PnL</div>
-            <div className="mt-1 text-xl font-semibold text-slate-100">
+          <div className="rounded-2xl border border-slate-800/80 bg-[#0c1220] p-4">
+            <div className="text-[11px] text-slate-400">Unrealized PnL</div>
+            <div
+              className={`mt-1 text-xl font-bold tabular-nums ${
+                acc.estimated_unrealized_pnl_sol == null
+                  ? "text-slate-400"
+                  : acc.estimated_unrealized_pnl_sol >= 0
+                    ? "text-emerald-400"
+                    : "text-rose-400"
+              }`}
+            >
               {acc.estimated_unrealized_pnl_sol != null
                 ? `${acc.estimated_unrealized_pnl_sol >= 0 ? "+" : ""}${acc.estimated_unrealized_pnl_sol.toFixed(4)} SOL`
                 : "Unknown"}
             </div>
-            <div className="text-[11px] text-slate-500">
-              {acc.valuation_complete ? "Live valued" : "Partial valuation"}
-            </div>
+            <div className="text-[11px] text-slate-500">{acc.open_positions_count} open holdings</div>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-[#0b1222] p-4">
-            <div className="text-[11px] text-slate-400">Realized Paper PnL</div>
+          <div className="rounded-2xl border border-slate-800/80 bg-[#0c1220] p-4">
+            <div className="text-[11px] text-slate-400">Realized Net PnL</div>
             <div
-              className={`mt-1 text-xl font-semibold ${
-                acc.realized_pnl_sol >= 0 ? "text-emerald-300" : "text-rose-300"
+              className={`mt-1 text-xl font-bold tabular-nums ${
+                acc.realized_pnl_sol >= 0 ? "text-emerald-400" : "text-rose-400"
               }`}
             >
               {acc.realized_pnl_sol >= 0 ? "+" : ""}
@@ -132,84 +155,78 @@ export function PortfolioPanel({
         </div>
       )}
 
-      {/* Open Positions */}
-      <div className="rounded-xl border border-slate-800 bg-[#0b1222] overflow-x-auto">
-        <div className="border-b border-slate-800 px-4 py-3 text-xs font-semibold text-slate-200">
-          Open Paper Positions ({portfolio?.open_positions.length ?? 0})
+      {/* Open Holdings */}
+      <div className="rounded-2xl border border-slate-800/80 bg-[#0c1220] overflow-hidden">
+        <div className="flex items-center justify-between border-b border-slate-800/80 px-4 py-3">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+            Open Paper Holdings ({portfolio?.open_positions.length ?? 0})
+          </h2>
+          <span className="text-[11px] text-amber-300/80">PAPER MODE</span>
         </div>
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-800 text-[11px] text-slate-400">
-            <tr>
-              <th className="px-3 py-2">Token</th>
-              <th className="px-3 py-2">Remaining</th>
-              <th className="px-3 py-2">Cost Basis</th>
-              <th className="px-3 py-2">Est. Value / uPnL</th>
-              <th className="px-3 py-2">Protection</th>
-              <th className="px-3 py-2 text-right">Manual Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/70">
-            {(portfolio?.open_positions.length ?? 0) === 0 ? (
-              <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                  No open paper positions. Select any token in Discovery to request a paper BUY quote.
-                </td>
-              </tr>
-            ) : (
-              portfolio!.open_positions.map((pos) => (
-                <tr key={pos.position_id} className="hover:bg-slate-800/30">
-                  <td className="px-3 py-2.5">
+        {(portfolio?.open_positions.length ?? 0) === 0 ? (
+          <div className="p-8 text-center text-xs text-slate-500">
+            No open paper positions. Select any token in Discover to preview a paper buy quote.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-800/70">
+            {portfolio!.open_positions.map((pos) => (
+              <div key={pos.position_id} className="p-4 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-800/25">
+                <div className="min-w-[160px]">
+                  <button
+                    type="button"
+                    onClick={() => onSelectMint(pos.mint)}
+                    className="text-sm font-bold text-sky-300 hover:underline"
+                  >
+                    {pos.symbol}
+                  </button>
+                  <div className="text-[11px] text-slate-400 tabular-nums">
+                    {pos.remaining_token_ui.toLocaleString()} tokens · Cost {pos.remaining_cost_sol.toFixed(4)} SOL
+                  </div>
+                </div>
+                <div className="text-xs tabular-nums">
+                  <div className="text-slate-200">
+                    Val: {pos.current_value_sol != null ? `${pos.current_value_sol.toFixed(4)} SOL` : "Unknown"}
+                  </div>
+                  <div
+                    className={`text-[11px] font-medium ${
+                      pos.unrealized_pnl_pct == null
+                        ? "text-slate-500"
+                        : pos.unrealized_pnl_pct >= 0
+                          ? "text-emerald-400"
+                          : "text-rose-400"
+                    }`}
+                  >
+                    uPnL:{" "}
+                    {pos.unrealized_pnl_pct != null
+                      ? `${pos.unrealized_pnl_pct >= 0 ? "+" : ""}${pos.unrealized_pnl_pct.toFixed(1)}%`
+                      : "Unknown"}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setEditingPos(pos)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-[#070a12] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:border-sky-500/50"
+                  >
+                    <Shield className="h-3.5 w-3.5 text-sky-400" />
+                    {pos.protection ? `${pos.protection.status} v${pos.protection.config_version}` : "Protect"}
+                  </button>
+                  {[50, 100].map((pct) => (
                     <button
+                      key={pct}
                       type="button"
-                      onClick={() => onSelectMint(pos.mint)}
-                      className="font-semibold text-sky-300 hover:underline"
+                      disabled={quickSellBusy !== null}
+                      onClick={() => void quickSell(pos, pct)}
+                      className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
                     >
-                      {pos.symbol}
+                      {quickSellBusy === `${pos.position_id}-${pct}` ? "..." : pct === 100 ? "Close" : `Sell ${pct}%`}
                     </button>
-                    <div className="text-[10px] text-slate-500">
-                      Entry: {pos.entry_price_usd ? `$${pos.entry_price_usd.toFixed(6)}` : "—"}
-                    </div>
-                  </td>
-                  <td className="px-3 py-2.5 text-slate-200">{pos.remaining_token_ui.toLocaleString()}</td>
-                  <td className="px-3 py-2.5 text-slate-200">{pos.remaining_cost_sol.toFixed(4)} SOL</td>
-                  <td className="px-3 py-2.5">
-                    <div>{pos.current_value_sol != null ? `${pos.current_value_sol.toFixed(4)} SOL` : "Unknown"}</div>
-                    <div
-                      className={`text-[10px] ${
-                        (pos.unrealized_pnl_sol ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"
-                      }`}
-                    >
-                      {pos.unrealized_pnl_pct != null ? `${pos.unrealized_pnl_pct >= 0 ? "+" : ""}${pos.unrealized_pnl_pct.toFixed(1)}%` : "—"}
-                    </div>
-                  </td>
-                  <td className="px-3 py-2.5">
-                    <button
-                      type="button"
-                      onClick={() => setEditingPos(pos)}
-                      className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
-                    >
-                      <Shield className="h-3 w-3 text-sky-400" />
-                      {pos.protection ? `${pos.protection.status} (v${pos.protection.config_version})` : "Configure"}
-                    </button>
-                  </td>
-                  <td className="px-3 py-2.5 text-right space-x-1">
-                    {[50, 100].map((pct) => (
-                      <button
-                        key={pct}
-                        type="button"
-                        disabled={quickSellBusy !== null}
-                        onClick={() => void quickSell(pos, pct)}
-                        className="rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
-                      >
-                        {quickSellBusy === `${pos.position_id}-${pct}` ? "..." : pct === 100 ? "Close 100%" : `Sell ${pct}%`}
-                      </button>
-                    ))}
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {editingPos && (
@@ -224,92 +241,65 @@ export function PortfolioPanel({
         />
       )}
 
-      {/* Closed Positions & Trade History */}
-      <div className="grid gap-5 lg:grid-cols-2">
-        <div className="rounded-xl border border-slate-800 bg-[#0b1222] overflow-x-auto">
-          <div className="border-b border-slate-800 px-4 py-3 text-xs font-semibold text-slate-200">
-            Paper Transaction History ({trades.length})
-          </div>
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-800 text-[11px] text-slate-400">
-              <tr>
-                <th className="px-3 py-2">Side</th>
-                <th className="px-3 py-2">Token</th>
-                <th className="px-3 py-2">SOL</th>
-                <th className="px-3 py-2">Authority</th>
-                <th className="px-3 py-2">Realized PnL</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/70">
-              {trades.length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
-                    No paper trades recorded yet.
-                  </td>
-                </tr>
-              ) : (
-                trades.slice(0, 25).map((t) => (
-                  <tr key={t.trade_id}>
-                    <td className={`px-3 py-2 font-semibold ${t.side === "BUY" ? "text-emerald-300" : "text-rose-300"}`}>
-                      {t.side}
-                    </td>
-                    <td className="px-3 py-2 text-slate-200">{t.symbol}</td>
-                    <td className="px-3 py-2 text-slate-300">{t.sol_amount.toFixed(4)}</td>
-                    <td className="px-3 py-2 text-[10px] text-slate-400">
-                      {t.execution_authority}
-                      {t.protection_rule_key ? ` (${t.protection_rule_key})` : ""}
-                    </td>
-                    <td className="px-3 py-2 text-slate-300">
-                      {t.realized_pnl_sol != null
-                        ? `${t.realized_pnl_sol >= 0 ? "+" : ""}${t.realized_pnl_sol.toFixed(4)} SOL`
-                        : "—"}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+      {/* Transaction History */}
+      <div className="rounded-2xl border border-slate-800/80 bg-[#0c1220] overflow-x-auto">
+        <div className="border-b border-slate-800/80 px-4 py-3 text-xs font-semibold uppercase tracking-wider text-slate-300">
+          Paper Transaction History ({trades.length})
         </div>
-
-        <div className="rounded-xl border border-slate-800 bg-[#0b1222] overflow-x-auto">
-          <div className="border-b border-slate-800 px-4 py-3 text-xs font-semibold text-slate-200">
-            Non-Executing Price Alerts ({alerts.length})
-          </div>
-          <div className="divide-y divide-slate-800/70 text-xs">
-            {alerts.length === 0 ? (
-              <div className="px-4 py-6 text-center text-slate-500">
-                No price alerts configured. Price alerts never execute trades.
-              </div>
+        <table className="w-full text-left text-xs">
+          <thead className="border-b border-slate-800/80 text-[11px] text-slate-500">
+            <tr>
+              <th className="px-4 py-2.5">Side</th>
+              <th className="px-4 py-2.5">Token</th>
+              <th className="px-4 py-2.5">SOL</th>
+              <th className="px-4 py-2.5">Authority</th>
+              <th className="px-4 py-2.5 text-right">Realized PnL</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-800/60 tabular-nums">
+            {trades.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                  No paper transactions settled yet.
+                </td>
+              </tr>
             ) : (
-              alerts.map((a) => (
-                <div key={a.alert_id} className="flex items-center justify-between px-4 py-2.5">
-                  <div>
-                    <span className="font-semibold text-slate-100">{a.symbol}</span>{" "}
-                    <span className="text-slate-400">
-                      {a.direction} ${a.target_price_usd}
-                    </span>
-                    <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
-                      {a.status}
-                    </span>
-                  </div>
-                  {a.status === "ACTIVE" && (
+              trades.slice(0, 30).map((t) => (
+                <tr key={t.trade_id} className="hover:bg-slate-800/25">
+                  <td className={`px-4 py-2.5 font-semibold ${t.side === "BUY" ? "text-emerald-400" : "text-rose-400"}`}>
+                    {t.side}
+                  </td>
+                  <td className="px-4 py-2.5">
                     <button
                       type="button"
-                      onClick={() =>
-                        void fetch(`/api/paper/alerts/${encodeURIComponent(a.alert_id)}`, {
-                          method: "DELETE",
-                        }).then(() => onRefresh())
-                      }
-                      className="text-[11px] text-slate-400 hover:text-rose-300"
+                      onClick={() => onSelectMint(t.mint)}
+                      className="font-medium text-slate-100 hover:text-sky-300"
                     >
-                      Cancel
+                      {t.symbol}
                     </button>
-                  )}
-                </div>
+                  </td>
+                  <td className="px-4 py-2.5 text-slate-300">{t.sol_amount.toFixed(4)}</td>
+                  <td className="px-4 py-2.5 text-[11px] text-slate-400">
+                    {t.execution_authority === "MANUAL_USER" ? "Manual" : `Protection (${t.protection_rule_key || "rule"})`}
+                  </td>
+                  <td
+                    className={`px-4 py-2.5 text-right font-medium ${
+                      t.realized_pnl_sol == null
+                        ? "text-slate-500"
+                        : t.realized_pnl_sol >= 0
+                          ? "text-emerald-400"
+                          : "text-rose-400"
+                    }`}
+                  >
+                    {t.realized_pnl_sol != null
+                      ? `${t.realized_pnl_sol >= 0 ? "+" : ""}${t.realized_pnl_sol.toFixed(4)} SOL`
+                      : "—"}
+                  </td>
+                </tr>
               ))
             )}
-          </div>
-        </div>
+          </tbody>
+        </table>
       </div>
     </div>
   );

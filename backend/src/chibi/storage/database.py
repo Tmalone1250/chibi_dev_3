@@ -9,9 +9,10 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import duckdb
 
@@ -78,6 +79,21 @@ class TerminalDatabase:
     @property
     def threads(self) -> int:
         return self._threads
+
+    @contextmanager
+    def transaction(self) -> Iterator[duckdb.DuckDBPyConnection]:
+        """Execute a block inside a real DuckDB transaction (COMMIT on success, ROLLBACK on error)."""
+        with self._lock:
+            self._conn.execute("BEGIN TRANSACTION")
+            try:
+                yield self._conn
+                self._conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
 
     def _init_schema(self) -> None:
         """Create foundation + Step 2 discovery/recommendation/watchlist/outcome tables."""

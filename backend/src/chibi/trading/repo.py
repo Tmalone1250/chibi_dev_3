@@ -106,6 +106,45 @@ class TradingRepository:
         self._initial_sol_lamports = max(1, int(round(initial_sol * LAMPORTS_PER_SOL)))
         self.ensure_account()
         self._seed_system_presets()
+        self.reconcile_interrupted_claims_on_startup()
+
+    def reconcile_interrupted_claims_on_startup(self) -> int:
+        """Reconcile any CLAIMED protection execution records left behind by an interrupted process.
+
+        If a settled paper_trade exists for the claim, mark it SETTLED to prevent duplicate execution.
+        Otherwise cancel the abandoned claim so it cannot permanently block future valid triggers.
+        """
+        now_iso = _utc_iso()
+        reconciled = 0
+        with self._db._lock:
+            rows = self._db._conn.execute(
+                "SELECT claim_id FROM protection_execution_claims WHERE status = 'CLAIMED'"
+            ).fetchall()
+            for (claim_id,) in rows:
+                trade_row = self._db._conn.execute(
+                    "SELECT trade_id FROM paper_trades WHERE quote_id = ? AND status = 'SETTLED' LIMIT 1",
+                    [f"pqt-{claim_id}"],
+                ).fetchone()
+                if trade_row:
+                    self._db._conn.execute(
+                        """
+                        UPDATE protection_execution_claims
+                        SET status = 'SETTLED', trade_id = ?, error_detail = 'Reconciled settled trade on startup', updated_at = ?
+                        WHERE claim_id = ?
+                        """,
+                        [str(trade_row[0]), now_iso, str(claim_id)],
+                    )
+                else:
+                    self._db._conn.execute(
+                        """
+                        UPDATE protection_execution_claims
+                        SET status = 'CANCELED', error_detail = 'Canceled abandoned claim on startup', updated_at = ?
+                        WHERE claim_id = ?
+                        """,
+                        [now_iso, str(claim_id)],
+                    )
+                reconciled += 1
+        return reconciled
 
     @property
     def db(self) -> TerminalDatabase:
@@ -548,14 +587,20 @@ class TradingRepository:
         rule_key: str,
         target_id: Optional[str],
         requested_quantity_atomic: int,
+        trigger_evidence: str = "",
         now: Optional[datetime] = None,
     ) -> Optional[dict[str, Any]]:
-        """Atomically claim a protection SELL execution; prevents duplicate triggers and concurrent overselling."""
+        """Atomically claim a protection SELL execution with strict lifecycle, mint, rule, and quantity binding."""
         now_iso = _utc_iso(now)
         with self._db._lock:
             plan = self.get_protection(protection_id)
             pos = self.get_position(position_id)
             if not plan or not pos:
+                return None
+            # Strict lifecycle and mint binding
+            if str(plan.get("position_id")) != str(pos.get("position_id")):
+                return None
+            if str(plan.get("mint")) != str(pos.get("mint")):
                 return None
             if str(pos.get("status")) != "OPEN" or int(pos.get("remaining_token_amount") or 0) <= 0:
                 return None
@@ -563,6 +608,21 @@ class TradingRepository:
                 return None
             if int(plan.get("config_version") or 0) != int(config_version):
                 return None
+
+            # Verify rule or target is actually enabled in persisted config
+            cfg_model = ProtectionConfig.model_validate(plan.get("config") or {})
+            if rule_key == "stop_loss" and not cfg_model.stop_loss.enabled:
+                return None
+            if rule_key == "breakeven" and not cfg_model.breakeven.enabled:
+                return None
+            if rule_key == "trailing_stop_loss" and not cfg_model.trailing_stop_loss.enabled:
+                return None
+            if rule_key == "trailing_take_profit" and not cfg_model.trailing_take_profit.enabled:
+                return None
+            if rule_key == "take_profit_target":
+                matching = [t for t in cfg_model.take_profit_targets if t.target_id == target_id and t.enabled]
+                if not matching:
+                    return None
 
             # Reject if another execution claim is already in flight for this position
             inflight = self._db._conn.execute(
@@ -585,8 +645,10 @@ class TradingRepository:
                 if already_filled:
                     return None
 
+            # Cap to BOTH authorized protection remaining quantity AND actual position remaining quantity
             rem = int(pos["remaining_token_amount"])
-            claim_qty = min(int(requested_quantity_atomic), rem)
+            auth_rem = int(plan.get("remaining_quantity_atomic") or 0)
+            claim_qty = min(int(requested_quantity_atomic), rem, auth_rem)
             if claim_qty <= 0:
                 return None
 
@@ -596,9 +658,20 @@ class TradingRepository:
                 INSERT INTO protection_execution_claims (
                     claim_id, protection_id, position_id, config_version, rule_key, target_id,
                     claimed_quantity_atomic, status, trade_id, error_detail, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CLAIMED', NULL, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'CLAIMED', NULL, ?, ?, ?)
                 """,
-                [claim_id, protection_id, position_id, int(config_version), rule_key, target_id, claim_qty, now_iso, now_iso],
+                [
+                    claim_id,
+                    protection_id,
+                    position_id,
+                    int(config_version),
+                    rule_key,
+                    target_id,
+                    claim_qty,
+                    trigger_evidence[:240] if trigger_evidence else None,
+                    now_iso,
+                    now_iso,
+                ],
             )
             return self.get_claim(claim_id)
 

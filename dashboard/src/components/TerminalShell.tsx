@@ -3,23 +3,22 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Compass,
   Lock,
   RefreshCw,
   Search,
-  Sparkles,
+  Settings,
   Star,
-  TrendingUp,
-  Clock,
-  BarChart3,
   Unlock,
   Wallet,
+  X,
 } from "lucide-react";
 import { PortfolioPanel } from "@/components/PortfolioPanel";
+import { SettingsPanel } from "@/components/SettingsPanel";
 import { TokenDetailPanel } from "@/components/TokenDetailPanel";
 import type {
   DiscoveryListResponse,
   ProvidersHealthResponse,
-  ProviderRuntimeState,
   RankedTokenItem,
   RecommendationOutcomeItem,
   SystemHealthResponse,
@@ -32,7 +31,10 @@ import type {
   ProtectionPresetRecord,
 } from "@/lib/trading-types";
 
-type TabId = "recommended" | "trending" | "new" | "portfolio" | "watchlist" | "outcomes";
+type NavDest = "discover" | "watchlist" | "portfolio" | "settings";
+type DiscoverView = "recommended" | "trending" | "new";
+
+const PREFS_STORAGE_KEY = "chibi_terminal_prefs_v1";
 
 function fmtUsd(v: number | null | undefined): string {
   if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return "—";
@@ -48,25 +50,10 @@ function fmtPct(v: number | null | undefined): string {
   return `${v >= 0 ? "+" : ""}${v.toFixed(1)}%`;
 }
 
-function providerStateBadge(state: ProviderRuntimeState): string {
-  switch (state) {
-    case "connected":
-      return "border-emerald-500/30 bg-emerald-500/15 text-emerald-300";
-    case "rate_limited":
-      return "border-amber-500/40 bg-amber-500/15 text-amber-300";
-    case "degraded":
-      return "border-orange-500/40 bg-orange-500/15 text-orange-300";
-    case "unavailable":
-      return "border-rose-500/40 bg-rose-500/15 text-rose-300";
-    case "not_tested":
-      return "border-sky-500/30 bg-sky-500/10 text-sky-300";
-    default:
-      return "border-slate-700 bg-slate-800/70 text-slate-400";
-  }
-}
-
 export function TerminalShell() {
-  const [tab, setTab] = useState<TabId>("recommended");
+  const [nav, setNav] = useState<NavDest>("discover");
+  const [discoverView, setDiscoverView] = useState<DiscoverView>("recommended");
+
   const [health, setHealth] = useState<SystemHealthResponse | null>(null);
   const [providers, setProviders] = useState<ProvidersHealthResponse | null>(null);
   const [recommended, setRecommended] = useState<RankedTokenItem[]>([]);
@@ -75,24 +62,53 @@ export function TerminalShell() {
   const [watchlist, setWatchlist] = useState<WatchlistItem[]>([]);
   const [outcomes, setOutcomes] = useState<RecommendationOutcomeItem[]>([]);
 
-  // Step 3 Paper Trading & Operator Session State
   const [authConfigured, setAuthConfigured] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
-  const [showUnlock, setShowUnlock] = useState(false);
-  const [passphrase, setPassphrase] = useState("");
   const [portfolio, setPortfolio] = useState<PortfolioResponse | null>(null);
   const [trades, setTrades] = useState<PaperTradeRecord[]>([]);
   const [presets, setPresets] = useState<ProtectionPresetRecord[]>([]);
   const [alerts, setAlerts] = useState<PriceAlertRecord[]>([]);
 
+  const [amountPresets, setAmountPresets] = useState<number[]>([0.1, 0.25, 0.5, 1.0]);
+  const [defaultSlippageBps, setDefaultSlippageBps] = useState<number>(300);
+  const [defaultMaxImpactPct, setDefaultMaxImpactPct] = useState<number>(5.0);
+
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<RankedTokenItem[] | null>(null);
   const [searching, setSearching] = useState(false);
 
-  const [selectedToken, setSelectedToken] = useState<RankedTokenItem | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [selectedMint, setSelectedMint] = useState<string | null>(null);
+  const [selectedInitial, setSelectedInitial] = useState<RankedTokenItem | null>(null);
+  const [initialLoaded, setInitialLoaded] = useState(false);
   const [refreshingCycle, setRefreshingCycle] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.amountPresets) && parsed.amountPresets.length > 0) {
+          setAmountPresets(parsed.amountPresets);
+        }
+        if (typeof parsed.defaultSlippageBps === "number") setDefaultSlippageBps(parsed.defaultSlippageBps);
+        if (typeof parsed.defaultMaxImpactPct === "number") setDefaultMaxImpactPct(parsed.defaultMaxImpactPct);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const updatePrefs = (prefs: { amountPresets: number[]; defaultSlippageBps: number; defaultMaxImpactPct: number }) => {
+    setAmountPresets(prefs.amountPresets);
+    setDefaultSlippageBps(prefs.defaultSlippageBps);
+    setDefaultMaxImpactPct(prefs.defaultMaxImpactPct);
+    try {
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   const loadPaperData = useCallback(async () => {
     const sRes = await fetch("/api/auth/session", { cache: "no-store" });
@@ -119,9 +135,8 @@ export function TerminalShell() {
     if (alRes.ok) setAlerts((await alRes.json()) as PriceAlertRecord[]);
   }, []);
 
+  // Silent background refresh that preserves scroll position and selected token
   const loadAll = useCallback(async () => {
-    setLoading(true);
-    setError(null);
     try {
       const [hRes, pRes, recRes, trRes, newRes, wlRes, outRes] = await Promise.all([
         fetch("/api/health", { cache: "no-store" }),
@@ -133,7 +148,13 @@ export function TerminalShell() {
         fetch("/api/outcomes?limit=40", { cache: "no-store" }),
       ]);
 
-      if (hRes.ok) setHealth((await hRes.json()) as SystemHealthResponse);
+      if (hRes.ok) {
+        setHealth((await hRes.json()) as SystemHealthResponse);
+        setError(null);
+      } else {
+        const body = await hRes.json().catch(() => ({}));
+        setError(body.detail || `Backend unavailable (HTTP ${hRes.status})`);
+      }
       if (pRes.ok) setProviders((await pRes.json()) as ProvidersHealthResponse);
       if (recRes.ok) setRecommended(((await recRes.json()) as DiscoveryListResponse).items);
       if (trRes.ok) setTrending(((await trRes.json()) as DiscoveryListResponse).items);
@@ -141,33 +162,31 @@ export function TerminalShell() {
       if (wlRes.ok) setWatchlist((await wlRes.json()) as WatchlistItem[]);
       if (outRes.ok) setOutcomes((await outRes.json()) as RecommendationOutcomeItem[]);
       await loadPaperData();
-
-      if (!hRes.ok) {
-        const body = await hRes.json().catch(() => ({}));
-        setError(body.detail || `Backend health check failed (HTTP ${hRes.status})`);
-      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reach backend API.");
+      setError(err instanceof Error ? err.message : "Backend connection unavailable.");
     } finally {
-      setLoading(false);
+      setInitialLoaded(true);
     }
   }, [loadPaperData]);
 
-  const handleUnlock = async (e: React.FormEvent) => {
-    e.preventDefault();
+  useEffect(() => {
+    void loadAll();
+    const id = setInterval(() => void loadAll(), 30000);
+    return () => clearInterval(id);
+  }, [loadAll]);
+
+  const handleUnlock = async (token: string) => {
     setError(null);
     const res = await fetch("/api/auth/session", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: passphrase }),
+      body: JSON.stringify({ token }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       setError(body.detail || "Invalid operator token.");
       return;
     }
-    setPassphrase("");
-    setShowUnlock(false);
     await loadPaperData();
   };
 
@@ -175,12 +194,6 @@ export function TerminalShell() {
     await fetch("/api/auth/session", { method: "DELETE" });
     await loadPaperData();
   };
-
-  useEffect(() => {
-    void loadAll();
-    const id = setInterval(() => void loadAll(), 30000);
-    return () => clearInterval(id);
-  }, [loadAll]);
 
   const handleRunCycle = async () => {
     setRefreshingCycle(true);
@@ -239,302 +252,331 @@ export function TerminalShell() {
         });
       }
       await loadAll();
-      if (selectedToken?.mint === token.mint) {
-        setSelectedToken({ ...token, in_watchlist: !token.in_watchlist });
+      if (selectedInitial?.mint === token.mint) {
+        setSelectedInitial({ ...token, in_watchlist: !token.in_watchlist });
       }
     } catch {
       setError("Failed to update watchlist.");
     }
   };
 
+  const openToken = (mint: string, initial?: RankedTokenItem | null) => {
+    setSelectedMint(mint);
+    setSelectedInitial(initial ?? null);
+  };
+
   const activeList: RankedTokenItem[] =
     searchResults !== null
       ? searchResults
-      : tab === "recommended"
+      : discoverView === "recommended"
         ? recommended
-        : tab === "trending"
+        : discoverView === "trending"
           ? trending
-          : tab === "new"
-            ? newlyDiscovered
-            : [];
+          : newlyDiscovered;
+
+  const navItems: Array<{ id: NavDest; label: string; icon: typeof Compass; badge?: number }> = [
+    { id: "discover", label: "Discover", icon: Compass },
+    { id: "watchlist", label: "Watchlist", icon: Star, badge: watchlist.length || undefined },
+    { id: "portfolio", label: "Portfolio", icon: Wallet, badge: portfolio?.open_positions.length || undefined },
+    { id: "settings", label: "Settings", icon: Settings },
+  ];
 
   return (
-    <div className="min-h-screen bg-[#060911] text-slate-100">
-      <header className="border-b border-slate-800/80 bg-[#0a101f]/90 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-          <div className="flex items-center gap-3">
-            <img
-              src="/chibi_agent.png"
-              alt="CHIBI"
-              className="h-9 w-9 rounded-lg border border-slate-700/80 object-cover"
-            />
-            <div>
-              <h1 className="text-base font-semibold tracking-tight text-slate-50">
-                CHIBI Manual Trading Terminal
-              </h1>
-              <p className="text-xs text-slate-400">
-                Step 3 &middot; Manual Paper Trading &amp; Position Protection
-              </p>
-            </div>
+    <div className="min-h-screen bg-[#070a12] text-slate-100 pb-20 md:pb-8">
+      {/* Compact Sticky Top Bar */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#070a12]/90 backdrop-blur-md">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3">
+          <div className="flex items-center gap-6">
+            <button
+              type="button"
+              onClick={() => setNav("discover")}
+              className="flex items-center gap-2.5 text-left"
+            >
+              <img
+                src="/chibi_agent.png"
+                alt="CHIBI"
+                className="h-8 w-8 rounded-lg border border-slate-700/80 object-cover"
+              />
+              <div>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-sm font-bold tracking-tight text-slate-50">CHIBI</span>
+                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-500/30">
+                    PAPER
+                  </span>
+                </div>
+              </div>
+            </button>
+
+            {/* Desktop Primary Nav (4 destinations) */}
+            <nav className="hidden md:flex items-center gap-1" aria-label="Primary navigation">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = nav === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setNav(item.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                      active
+                        ? "bg-slate-800/90 text-slate-50"
+                        : "text-slate-400 hover:bg-slate-800/40 hover:text-slate-200"
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{item.label}</span>
+                    {item.badge != null && (
+                      <span className="rounded-full bg-slate-700/80 px-1.5 py-0.2 text-[10px] text-slate-200 tabular-nums">
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-semibold text-amber-200">
-              PAPER TRADING ONLY · NO LIVE AUTHORITY
-            </span>
+          <div className="flex items-center gap-2">
             {authenticated && portfolio && (
-              <span className="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs font-medium text-emerald-300">
-                {portfolio.account.sol_balance.toFixed(4)} Paper SOL
-              </span>
-            )}
-            {authenticated ? (
               <button
                 type="button"
-                onClick={() => void handleLock()}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                onClick={() => setNav("portfolio")}
+                className="rounded-lg border border-slate-800 bg-[#0c1220] px-2.5 py-1.5 text-xs font-semibold text-emerald-300 tabular-nums hover:border-slate-700"
               >
-                <Unlock className="h-3.5 w-3.5 text-emerald-400" />
-                Lock Session
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setShowUnlock((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
-              >
-                <Lock className="h-3.5 w-3.5" />
-                {authConfigured ? "Unlock Paper Trading" : "Operator Token Unset"}
+                {portfolio.account.sol_balance.toFixed(3)} SOL
               </button>
             )}
             <button
               type="button"
-              onClick={() => void handleRunCycle()}
-              disabled={refreshingCycle}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-50"
+              onClick={() => setNav("settings")}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                authenticated
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : "border-amber-500/35 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+              }`}
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshingCycle ? "animate-spin" : ""}`} />
-              {refreshingCycle ? "Scanning..." : "Scan Now"}
+              {authenticated ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+              <span className="hidden sm:inline">{authenticated ? "Unlocked" : "Unlock"}</span>
             </button>
           </div>
         </div>
-        {showUnlock && !authenticated && (
-          <form
-            onSubmit={(e) => void handleUnlock(e)}
-            className="mx-auto flex max-w-7xl items-center justify-end gap-2 border-t border-slate-800/80 px-5 py-2.5 text-xs"
-          >
-            <input
-              type="password"
-              value={passphrase}
-              onChange={(e) => setPassphrase(e.target.value)}
-              placeholder="Enter TERMINAL_OPERATOR_TOKEN..."
-              className="w-64 rounded border border-slate-700 bg-[#0b1222] px-2.5 py-1 text-slate-100"
-            />
-            <button
-              type="submit"
-              className="rounded border border-emerald-500/40 bg-emerald-500/20 px-3 py-1 font-medium text-emerald-200 hover:bg-emerald-500/30"
-            >
-              Unlock
-            </button>
-          </form>
-        )}
       </header>
 
-      <main className="mx-auto max-w-7xl space-y-5 px-5 py-6">
+      <main className="mx-auto max-w-7xl px-4 py-5 space-y-4">
         {error && (
-          <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200">
-            {error}
+          <div className="flex items-center justify-between rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200">
+            <span>{error}</span>
+            <button type="button" onClick={() => setError(null)} className="text-rose-300 hover:text-white">
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
 
-        {/* Provider Runtime Health Bar */}
-        <section className="rounded-xl border border-slate-800 bg-[#0b1222] px-4 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-medium text-slate-400">Providers:</span>
-              {(providers?.providers ?? []).map((p) => (
-                <span
-                  key={p.name}
-                  title={p.last_error || `${p.name}: ${p.state} (${p.success_count} ok / ${p.error_count} err)`}
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${providerStateBadge(p.state)}`}
-                >
-                  <span className="capitalize">{p.name}</span>
-                  <span className="opacity-75">· {p.state.replace("_", " ")}</span>
-                </span>
-              ))}
-            </div>
-            {health && (
-              <span className="text-[11px] text-slate-500">
-                DB {health.database.status.toUpperCase()} (v{health.database.schema_version}) · RSS {health.rss_mb} MiB
-              </span>
+        <div className={`grid gap-5 ${selectedMint ? "lg:grid-cols-12" : "grid-cols-1"}`}>
+          <div className={selectedMint ? "lg:col-span-7 space-y-4" : "col-span-1 space-y-4"}>
+            {/* DISCOVER VIEW */}
+            {nav === "discover" && (
+              <>
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="inline-flex rounded-xl border border-slate-800/80 bg-[#0c1220] p-1 self-start">
+                    {(
+                      [
+                        { id: "recommended", label: "Recommended" },
+                        { id: "trending", label: "Trending" },
+                        { id: "new", label: "New" },
+                      ] as const
+                    ).map((v) => (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() => {
+                          setSearchResults(null);
+                          setDiscoverView(v.id);
+                        }}
+                        className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                          searchResults === null && discoverView === v.id
+                            ? "bg-slate-800 text-slate-50 shadow-sm"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {v.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <form onSubmit={(e) => void handleSearch(e)} className="relative flex-1 sm:w-64">
+                      <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-500" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => {
+                          setSearchQuery(e.target.value);
+                          if (!e.target.value.trim()) setSearchResults(null);
+                        }}
+                        placeholder="Search ticker, name, or mint..."
+                        className="w-full rounded-xl border border-slate-800 bg-[#0c1220] py-2 pl-8 pr-8 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                      />
+                      {searchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery("");
+                            setSearchResults(null);
+                          }}
+                          className="absolute right-2.5 top-2.5 text-slate-500 hover:text-slate-200"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </form>
+                    <button
+                      type="button"
+                      onClick={() => void handleRunCycle()}
+                      disabled={refreshingCycle}
+                      className="rounded-xl border border-slate-800 bg-[#0c1220] p-2 text-slate-300 hover:border-slate-700 hover:text-white disabled:opacity-50"
+                      title="Refresh discovery scan"
+                      aria-label="Refresh discovery scan"
+                    >
+                      <RefreshCw className={`h-4 w-4 ${refreshingCycle ? "animate-spin" : ""}`} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Compact Fomo-inspired Token Rows */}
+                <div className="rounded-2xl border border-slate-800/80 bg-[#0c1220] overflow-hidden">
+                  {searching ? (
+                    <div className="p-10 text-center text-xs text-slate-400">Searching Solana pairs...</div>
+                  ) : activeList.length === 0 ? (
+                    <div className="p-10 text-center text-xs text-slate-500">
+                      {!initialLoaded
+                        ? "Loading discovery feed..."
+                        : searchResults !== null
+                          ? "No Solana tokens matched your search."
+                          : "No tokens discovered yet. Tap the refresh icon to run a scan."}
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-800/60">
+                      {activeList.map((item) => (
+                        <div
+                          key={item.mint}
+                          onClick={() => openToken(item.mint, item)}
+                          className={`flex items-center justify-between gap-3 px-4 py-3 cursor-pointer transition hover:bg-slate-800/35 ${
+                            selectedMint === item.mint ? "bg-sky-950/30" : ""
+                          }`}
+                        >
+                          {/* Left: Avatar + Symbol/Name + Concise tags */}
+                          <div className="flex items-center gap-3 min-w-0">
+                            {item.image_url ? (
+                              <img
+                                src={item.image_url}
+                                alt={item.symbol}
+                                className="h-9 w-9 rounded-full border border-slate-800 object-cover shrink-0"
+                              />
+                            ) : (
+                              <div className="flex h-9 w-9 items-center justify-center rounded-full bg-slate-800 text-xs font-bold text-slate-200 shrink-0">
+                                {item.symbol.slice(0, 2)}
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate text-sm font-bold text-slate-50">{item.symbol}</span>
+                                <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums">
+                                  {item.rank_score.toFixed(0)}
+                                </span>
+                                {item.safety_status === "WARNINGS" && (
+                                  <AlertTriangle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                                )}
+                                {item.is_stale && (
+                                  <span className="rounded bg-amber-500/15 px-1 text-[9px] font-medium text-amber-300">
+                                    STALE
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 text-[11px] text-slate-400 truncate">
+                                <span className="truncate max-w-[130px]">{item.name}</span>
+                                <span className="text-slate-600">·</span>
+                                <span className="tabular-nums">MC {fmtUsd(item.market_cap_usd)}</span>
+                                <span className="hidden sm:inline text-slate-600">·</span>
+                                <span className="hidden sm:inline tabular-nums">Liq {fmtUsd(item.liquidity_usd)}</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Right: 5m Change + Volume + Watchlist Star */}
+                          <div className="flex items-center gap-3 shrink-0">
+                            <div className="text-right tabular-nums">
+                              <div
+                                className={`text-sm font-semibold ${
+                                  item.price_change_5m_pct >= 0 ? "text-emerald-400" : "text-rose-400"
+                                }`}
+                              >
+                                {fmtPct(item.price_change_5m_pct)}
+                              </div>
+                              <div className="text-[11px] text-slate-400">
+                                {fmtUsd(item.volume_5m_usd)} · {item.buys_5m}B/{item.sells_5m}S
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleToggleWatchlist(item);
+                              }}
+                              className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-800 hover:text-amber-300"
+                              aria-label="Toggle watchlist"
+                            >
+                              <Star
+                                className={`h-4 w-4 ${
+                                  item.in_watchlist ? "fill-amber-300 text-amber-300" : ""
+                                }`}
+                              />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
             )}
-          </div>
-        </section>
 
-        {/* Search Bar + Tabs */}
-        <section className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                { id: "recommended", label: `Recommended (${recommended.length})`, icon: Sparkles },
-                { id: "trending", label: `Trending (${trending.length})`, icon: TrendingUp },
-                { id: "new", label: `Newly Discovered (${newlyDiscovered.length})`, icon: Clock },
-                { id: "portfolio", label: `Paper Portfolio (${portfolio?.open_positions.length ?? 0})`, icon: Wallet },
-                { id: "watchlist", label: `Watchlist (${watchlist.length})`, icon: Star },
-                { id: "outcomes", label: `Outcomes (${outcomes.length})`, icon: BarChart3 },
-              ] as const
-            ).map((t) => {
-              const Icon = t.icon;
-              const active = searchResults === null && tab === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => {
-                    setSearchResults(null);
-                    setTab(t.id);
-                  }}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-                    active
-                      ? "border-sky-500/50 bg-sky-500/20 text-sky-100"
-                      : "border-slate-800 bg-[#0b1222] text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {t.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <form onSubmit={(e) => void handleSearch(e)} className="flex items-center gap-2">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search symbol, name, or mint..."
-                className="w-64 rounded-lg border border-slate-700 bg-[#0b1222] py-1.5 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={searching}
-              className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-            >
-              {searching ? "..." : "Search"}
-            </button>
-            {searchResults !== null && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchResults(null);
-                  setSearchQuery("");
-                }}
-                className="text-xs text-slate-400 hover:text-slate-200"
-              >
-                Clear
-              </button>
-            )}
-          </form>
-        </section>
-
-        {/* Main Content Grid */}
-        <div className={`grid gap-5 ${selectedToken ? "lg:grid-cols-12" : "grid-cols-1"}`}>
-          <div className={selectedToken ? "lg:col-span-7" : "col-span-1"}>
-            {tab === "portfolio" && searchResults === null ? (
-              <PortfolioPanel
-                authenticated={authenticated}
-                portfolio={portfolio}
-                trades={trades}
-                presets={presets}
-                alerts={alerts}
-                onRefresh={loadAll}
-                onSelectMint={(mint) => {
-                  const found =
-                    recommended.find((x) => x.mint === mint) ||
-                    trending.find((x) => x.mint === mint) ||
-                    newlyDiscovered.find((x) => x.mint === mint);
-                  if (found) setSelectedToken(found);
-                }}
-              />
-            ) : tab === "watchlist" && searchResults === null ? (
-              <div className="rounded-xl border border-slate-800 bg-[#0b1222] overflow-hidden">
-                <div className="border-b border-slate-800 px-4 py-3 text-xs font-semibold text-slate-200">
-                  Persistent Watchlist
+            {/* WATCHLIST VIEW */}
+            {nav === "watchlist" && (
+              <div className="rounded-2xl border border-slate-800/80 bg-[#0c1220] overflow-hidden">
+                <div className="border-b border-slate-800/80 px-4 py-3 text-xs font-semibold uppercase tracking-wider text-slate-300">
+                  Watchlist ({watchlist.length})
                 </div>
                 {watchlist.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-slate-500">
-                    No tokens in watchlist yet. Click the star icon on any discovered or searched token to pin it here.
+                  <div className="p-10 text-center text-xs text-slate-500">
+                    Your watchlist is empty. Star any token in Discover to keep track of it here.
                   </div>
                 ) : (
-                  <div className="divide-y divide-slate-800/80">
+                  <div className="divide-y divide-slate-800/60">
                     {watchlist.map((w) => (
                       <div
                         key={w.mint}
-                        className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-800/30 cursor-pointer"
-                        onClick={() =>
-                          setSelectedToken(
-                            w.latest ?? {
-                              mint: w.mint,
-                              symbol: w.symbol || w.mint.slice(0, 6),
-                              name: w.name,
-                              pair_address: w.pair_address,
-                              dex_id: "",
-                              pool_identity_status: "UNKNOWN",
-                              price_usd: 0,
-                              market_cap_usd: 0,
-                              liquidity_usd: 0,
-                              volume_5m_usd: 0,
-                              volume_1h_usd: 0,
-                              volume_24h_usd: 0,
-                              buys_5m: 0,
-                              sells_5m: 0,
-                              buys_1h: 0,
-                              sells_1h: 0,
-                              price_change_5m_pct: 0,
-                              price_change_1h_pct: 0,
-                              price_change_24h_pct: 0,
-                              discovery_source: "WATCHLIST",
-                              discovery_sources: ["WATCHLIST"],
-                              is_new_discovery: false,
-                              observed_at: w.updated_at,
-                              is_stale: false,
-                              rank_score: 0,
-                              score_disclaimer: "Deterministic market-activity rank (0-100); not a probability of profit.",
-                              score_breakdown: {
-                                market_state_pts: 0,
-                                volume_accel_pts: 0,
-                                momentum_pts: 0,
-                                activity_pts: 0,
-                                liquidity_stability_pts: 0,
-                                recency_pts: 0,
-                                risk_adjustment_pts: 0,
-                              },
-                              market_state: "INSUFFICIENT_EVIDENCE",
-                              rationale: [],
-                              evidence: {},
-                              risk_warnings: [],
-                              missing_data: [],
-                              safety_status: "UNKNOWN",
-                              in_watchlist: true,
-                            },
-                          )
-                        }
+                        onClick={() => openToken(w.mint, w.latest)}
+                        className="flex items-center justify-between gap-3 px-4 py-3 cursor-pointer hover:bg-slate-800/35"
                       >
-                        <div>
-                          <div className="text-sm font-medium text-slate-100">
-                            {w.symbol || w.mint.slice(0, 6)}{" "}
-                            <span className="text-xs text-slate-400">{w.name}</span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-bold text-slate-100">{w.symbol || w.mint.slice(0, 6)}</span>
+                            <span className="truncate text-xs text-slate-400">{w.name}</span>
+                            {w.latest?.safety_status === "WARNINGS" && (
+                              <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
+                            )}
                           </div>
-                          <div className="font-mono text-[11px] text-slate-500">{w.mint}</div>
+                          <div className="font-mono text-[11px] text-slate-500">
+                            {w.mint.slice(0, 8)}...{w.mint.slice(-6)}
+                          </div>
                         </div>
-                        <div className="flex items-center gap-4 text-xs">
+                        <div className="flex items-center gap-3">
                           {w.latest && (
-                            <div className="text-right">
-                              <div className="text-slate-100">{fmtUsd(w.latest.price_usd)}</div>
-                              <div className="text-[11px] text-slate-400">
-                                Rank {w.latest.rank_score.toFixed(1)}
+                            <div className="text-right text-xs tabular-nums">
+                              <div className="font-semibold text-slate-100">{fmtUsd(w.latest.price_usd)}</div>
+                              <div className={w.latest.price_change_5m_pct >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                                {fmtPct(w.latest.price_change_5m_pct)}
                               </div>
                             </div>
                           )}
@@ -546,7 +588,7 @@ export function TerminalShell() {
                                 method: "DELETE",
                               }).then(() => loadAll());
                             }}
-                            className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                            className="rounded-lg border border-slate-800 px-2.5 py-1 text-[11px] text-slate-400 hover:border-rose-500/40 hover:text-rose-300"
                           >
                             Remove
                           </button>
@@ -556,219 +598,97 @@ export function TerminalShell() {
                   </div>
                 )}
               </div>
-            ) : tab === "outcomes" && searchResults === null ? (
-              <div className="rounded-xl border border-slate-800 bg-[#0b1222] overflow-x-auto">
-                <div className="border-b border-slate-800 px-4 py-3">
-                  <div className="text-xs font-semibold text-slate-200">
-                    Persisted Recommendation Forward Market Outcomes
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    Market price observations at +1m, +5m, +15m, and +30m after recommendation snapshots. Not executable trading profits.
-                  </p>
-                </div>
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-slate-800 text-[11px] text-slate-400">
-                    <tr>
-                      <th className="px-3 py-2">Token</th>
-                      <th className="px-3 py-2">Rank / State</th>
-                      <th className="px-3 py-2">Baseline</th>
-                      <th className="px-3 py-2">+1m</th>
-                      <th className="px-3 py-2">+5m</th>
-                      <th className="px-3 py-2">+15m</th>
-                      <th className="px-3 py-2">+30m</th>
-                      <th className="px-3 py-2">MFE / MAE</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/70">
-                    {outcomes.length === 0 ? (
-                      <tr>
-                        <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
-                          No recommendation snapshots tracked yet. Run a discovery scan to begin recording.
-                        </td>
-                      </tr>
-                    ) : (
-                      outcomes.map((o) => (
-                        <tr key={o.id} className="hover:bg-slate-800/30">
-                          <td className="px-3 py-2 font-medium text-slate-100">{o.symbol}</td>
-                          <td className="px-3 py-2 text-slate-300">
-                            {o.rank_score != null ? o.rank_score.toFixed(1) : "—"} · {o.market_state || "—"}
-                          </td>
-                          <td className="px-3 py-2 text-slate-300">{fmtUsd(o.baseline_price_usd)}</td>
-                          <td className="px-3 py-2">
-                            {o.status_1m === "OBSERVED" ? fmtPct(o.return_1m_pct) : <span className="text-slate-500">{o.status_1m}</span>}
-                          </td>
-                          <td className="px-3 py-2">
-                            {o.status_5m === "OBSERVED" ? fmtPct(o.return_5m_pct) : <span className="text-slate-500">{o.status_5m}</span>}
-                          </td>
-                          <td className="px-3 py-2">
-                            {o.status_15m === "OBSERVED" ? fmtPct(o.return_15m_pct) : <span className="text-slate-500">{o.status_15m}</span>}
-                          </td>
-                          <td className="px-3 py-2">
-                            {o.status_30m === "OBSERVED" ? fmtPct(o.return_30m_pct) : <span className="text-slate-500">{o.status_30m}</span>}
-                          </td>
-                          <td className="px-3 py-2 text-slate-400">
-                            {fmtPct(o.mfe_pct)} / {fmtPct(o.mae_pct)}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <div className="rounded-xl border border-slate-800 bg-[#0b1222] overflow-x-auto">
-                <div className="flex items-center justify-between border-b border-slate-800 px-4 py-2.5">
-                  <span className="text-xs font-semibold text-slate-200">
-                    {searchResults !== null
-                      ? `Search Results (${searchResults.length})`
-                      : tab === "recommended"
-                        ? "Recommended Opportunities (Rank is not a probability of profit)"
-                        : tab === "trending"
-                          ? "Trending by Active Volume & Flow"
-                          : "Newly Discovered Pools & Listings"}
-                  </span>
-                  <span className="text-[11px] text-slate-500">
-                    Click any row for chart, evidence &amp; safety report
-                  </span>
-                </div>
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-slate-800 text-[11px] text-slate-400">
-                    <tr>
-                      <th className="px-3 py-2">Token</th>
-                      <th className="px-3 py-2">Rank</th>
-                      <th className="px-3 py-2">Price / 5m</th>
-                      <th className="px-3 py-2">MC / Liq</th>
-                      <th className="px-3 py-2">5m Vol / Tx</th>
-                      <th className="px-3 py-2">Safety</th>
-                      <th className="px-3 py-2">Source</th>
-                      <th className="px-2 py-2 text-right">Watch</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/70">
-                    {activeList.length === 0 ? (
-                      <tr>
-                        <td colSpan={8} className="px-4 py-10 text-center text-slate-500">
-                          {loading
-                            ? "Loading discovery feed..."
-                            : "No tokens in this view yet. Click 'Scan Now' to run a discovery cycle."}
-                        </td>
-                      </tr>
-                    ) : (
-                      activeList.map((item) => (
-                        <tr
-                          key={item.mint}
-                          onClick={() => setSelectedToken(item)}
-                          className={`cursor-pointer transition hover:bg-slate-800/40 ${
-                            selectedToken?.mint === item.mint ? "bg-sky-950/30" : ""
-                          }`}
-                        >
-                          <td className="px-3 py-2.5">
-                            <div className="flex items-center gap-2">
-                              {item.image_url ? (
-                                <img
-                                  src={item.image_url}
-                                  alt={item.symbol}
-                                  className="h-6 w-6 rounded-full object-cover"
-                                />
-                              ) : (
-                                <div className="flex h-6 w-6 items-center justify-center rounded-full bg-slate-800 text-[10px] font-bold text-slate-300">
-                                  {item.symbol.slice(0, 2)}
-                                </div>
-                              )}
-                              <div>
-                                <div className="font-semibold text-slate-100">{item.symbol}</div>
-                                <div className="max-w-[120px] truncate text-[10px] text-slate-400">
-                                  {item.name}
-                                </div>
-                              </div>
-                            </div>
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <div className="font-semibold text-sky-300">{item.rank_score.toFixed(1)}</div>
-                            <div className="text-[10px] text-slate-500">{item.market_state}</div>
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <div className="text-slate-100">{fmtUsd(item.price_usd)}</div>
-                            <div
-                              className={`text-[10px] ${
-                                item.price_change_5m_pct >= 0 ? "text-emerald-400" : "text-rose-400"
-                              }`}
-                            >
-                              {fmtPct(item.price_change_5m_pct)}
-                            </div>
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <div className="text-slate-200">{fmtUsd(item.market_cap_usd)}</div>
-                            <div className="text-[10px] text-slate-500">Liq {fmtUsd(item.liquidity_usd)}</div>
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <div className="text-slate-200">{fmtUsd(item.volume_5m_usd)}</div>
-                            <div className="text-[10px] text-slate-500">
-                              {item.buys_5m}B / {item.sells_5m}S
-                            </div>
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <span
-                              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                                item.safety_status === "VERIFIED_CLEAR"
-                                  ? "bg-emerald-500/15 text-emerald-300"
-                                  : item.safety_status === "WARNINGS"
-                                    ? "bg-rose-500/15 text-rose-300"
-                                    : "bg-slate-800 text-slate-400"
-                              }`}
-                            >
-                              {item.safety_status === "WARNINGS" && <AlertTriangle className="h-2.5 w-2.5" />}
-                              {item.safety_status}
-                            </span>
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <div className="text-[10px] text-slate-300">{item.discovery_source}</div>
-                            {item.is_stale && (
-                              <span className="text-[10px] text-amber-400">STALE</span>
-                            )}
-                          </td>
-                          <td className="px-2 py-2.5 text-right">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleToggleWatchlist(item);
-                              }}
-                              className="rounded p-1 text-slate-400 hover:text-amber-300"
-                              aria-label="Toggle watchlist"
-                            >
-                              <Star
-                                className={`h-4 w-4 ${
-                                  item.in_watchlist ? "fill-amber-300 text-amber-300" : ""
-                                }`}
-                              />
-                            </button>
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+            )}
+
+            {/* PORTFOLIO VIEW */}
+            {nav === "portfolio" && (
+              <PortfolioPanel
+                authenticated={authenticated}
+                portfolio={portfolio}
+                trades={trades}
+                presets={presets}
+                onRequestUnlock={() => setNav("settings")}
+                onRefresh={loadAll}
+                onSelectMint={(mint) => {
+                  const found =
+                    recommended.find((x) => x.mint === mint) ||
+                    trending.find((x) => x.mint === mint) ||
+                    newlyDiscovered.find((x) => x.mint === mint);
+                  openToken(mint, found);
+                }}
+              />
+            )}
+
+            {/* SETTINGS VIEW */}
+            {nav === "settings" && (
+              <SettingsPanel
+                health={health}
+                providers={providers}
+                outcomes={outcomes}
+                presets={presets}
+                alerts={alerts}
+                authConfigured={authConfigured}
+                authenticated={authenticated}
+                amountPresets={amountPresets}
+                defaultSlippageBps={defaultSlippageBps}
+                defaultMaxImpactPct={defaultMaxImpactPct}
+                onUpdatePrefs={updatePrefs}
+                onUnlock={handleUnlock}
+                onLock={handleLock}
+                onRefresh={loadAll}
+              />
             )}
           </div>
 
-          {selectedToken && (
+          {/* Focused Token Detail Drawer / Panel */}
+          {selectedMint && (
             <div className="lg:col-span-5">
               <TokenDetailPanel
-                mint={selectedToken.mint}
-                initialToken={selectedToken}
+                mint={selectedMint}
+                initialToken={selectedInitial}
                 authenticated={authenticated}
-                openPosition={portfolio?.open_positions.find((p) => p.mint === selectedToken.mint) ?? null}
+                availableSol={portfolio?.account.sol_balance ?? null}
+                openPosition={portfolio?.open_positions.find((p) => p.mint === selectedMint) ?? null}
                 presets={presets}
+                amountPresets={amountPresets}
+                defaultSlippageBps={defaultSlippageBps}
+                defaultMaxImpactPct={defaultMaxImpactPct}
+                onRequestUnlock={() => setNav("settings")}
                 onTradeSettled={loadAll}
-                onClose={() => setSelectedToken(null)}
+                onClose={() => {
+                  setSelectedMint(null);
+                  setSelectedInitial(null);
+                }}
                 onToggleWatchlist={handleToggleWatchlist}
               />
             </div>
           )}
         </div>
       </main>
+
+      {/* Mobile Bottom Navigation Bar */}
+      <nav
+        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 border-t border-slate-800/90 bg-[#070a12]/95 backdrop-blur-md md:hidden"
+        aria-label="Mobile navigation"
+      >
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = nav === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setNav(item.id)}
+              className={`flex flex-col items-center justify-center gap-0.5 py-2.5 text-[11px] font-medium transition ${
+                active ? "text-sky-300" : "text-slate-500"
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 }

@@ -55,13 +55,15 @@ class TakeProfitTargetConfig(BaseModel):
 
 
 class ProtectionConfig(BaseModel):
-    """User-configured optional position protection parameters."""
+    """User-configured optional position protection parameters and exit execution policy."""
 
     stop_loss: StopLossConfig = Field(default_factory=StopLossConfig)
     breakeven: BreakEvenConfig = Field(default_factory=BreakEvenConfig)
     trailing_take_profit: TrailingTakeProfitConfig = Field(default_factory=TrailingTakeProfitConfig)
     trailing_stop_loss: TrailingStopLossConfig = Field(default_factory=TrailingStopLossConfig)
     take_profit_targets: list[TakeProfitTargetConfig] = Field(default_factory=list)
+    max_slippage_bps: int = Field(default=300, ge=10, le=5000)
+    max_price_impact_pct: float = Field(default=10.0, ge=0.1, le=50.0)
 
 
 class ProtectionUpsertRequest(BaseModel):
@@ -173,6 +175,7 @@ class PaperQuoteResponse(BaseModel):
     price_usd: Optional[float] = None
     estimated_fee_lamports: Optional[int] = None
     fee_known: bool = True
+    fee_note: str = "Estimated simulated paper network fee (not an on-chain blockchain fee)."
     slippage_bps: int
     price_impact_pct: Optional[float] = None
     quote_source: str
@@ -217,6 +220,7 @@ class PaperTradeRecord(BaseModel):
     execution_price_usd: Optional[float] = None
     fee_lamports: Optional[int] = None
     fee_known: bool = True
+    fee_note: str = "Estimated simulated paper network fee (not an on-chain blockchain fee)."
     slippage_bps: Optional[int] = None
     price_impact_pct: Optional[float] = None
     realized_pnl_lamports: Optional[int] = None

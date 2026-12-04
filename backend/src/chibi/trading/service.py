@@ -33,6 +33,7 @@ from chibi.trading.models import (
     PaperTradeConfirmResponse,
     PaperTradeRecord,
     PortfolioResponse,
+    ProtectionConfig,
     ProtectionPlanRecord,
 )
 from chibi.trading.repo import DEFAULT_ACCOUNT_ID, TradingRepository
@@ -97,6 +98,7 @@ class PaperTradingService:
         self._repo = repo
         self._jupiter = jupiter
         self._health = health_tracker
+        self._post_settle_hook: Optional[Any] = None
 
     @property
     def repo(self) -> TradingRepository:
@@ -510,6 +512,7 @@ class PaperTradingService:
             raise TradingError("Quote price impact exceeds authorized limit.", status_code=400, code="PRICE_IMPACT_EXCEEDED")
 
         settled_out = int(quote["expected_output_atomic"])
+        settled_impact = quote.get("price_impact_pct")
         if req.verify_live_drift:
             fresh = await self._jupiter.fetch_swap_quote(
                 http_client,
@@ -522,6 +525,14 @@ class PaperTradingService:
             fresh_out = _extract_quote_out_amount(fresh)
             if fresh_out <= 0:
                 raise TradingError("Refreshed quote returned zero output.", status_code=503, code="INVALID_QUOTE")
+            fresh_impact = _extract_price_impact_pct(fresh)
+            if fresh_impact is not None and fresh_impact > max_impact:
+                self._repo.mark_quote_status(quote["quote_id"], "EXPIRED")
+                raise TradingError(
+                    f"Refreshed quote price impact ({fresh_impact:.2f}%) exceeds authorized limit ({max_impact:.2f}%).",
+                    status_code=400,
+                    code="PRICE_IMPACT_EXCEEDED",
+                )
             drift_pct = abs(fresh_out - settled_out) / max(settled_out, 1) * 100.0
             if drift_pct > float(self._config.PAPER_MAX_QUOTE_DRIFT_PCT):
                 self._repo.mark_quote_status(quote["quote_id"], "EXPIRED")
@@ -531,14 +542,19 @@ class PaperTradingService:
                     code="QUOTE_DRIFT_EXCEEDED",
                 )
             settled_out = fresh_out
+            settled_impact = fresh_impact
 
-        # Atomic settlement under DuckDB lock
-        now_iso = _utc_now().isoformat()
-        with self._repo.db._lock:
-            # Re-verify quote status atomically inside lock
+        # Atomic settlement inside a real DuckDB transaction (all-or-nothing commit/rollback)
+        now_commit = _utc_now()
+        now_iso = now_commit.isoformat()
+        with self._repo.db.transaction():
+            # Re-verify quote status AND expiration atomically immediately before settlement
             q_live = self._repo.get_quote(quote["quote_id"])
             if not q_live or q_live["status"] != "PENDING":
                 raise TradingError("Quote already consumed or expired.", status_code=409, code="DUPLICATE_CONFIRMATION")
+            if now_commit > _parse_iso(str(q_live["expires_at"])):
+                self._repo.mark_quote_status(str(q_live["quote_id"]), "EXPIRED")
+                raise TradingError("Quote expired before settlement commit.", status_code=409, code="QUOTE_EXPIRED")
 
             trade_row, pos_row = self._settle_locked(
                 account_id=str(quote["account_id"]),
@@ -553,8 +569,8 @@ class PaperTradingService:
                 price_usd=quote.get("price_usd"),
                 fee_lamports=int(quote["estimated_fee_lamports"]) if quote.get("estimated_fee_lamports") is not None else None,
                 fee_known=bool(quote.get("fee_known", True)),
-                slippage_bps=int(quote.get("slippage_bps") or 300),
-                price_impact_pct=quote.get("price_impact_pct"),
+                slippage_bps=int(req.max_slippage_bps or quote.get("slippage_bps") or 300),
+                price_impact_pct=settled_impact,
                 execution_authority="MANUAL_USER",
                 authorized_by=user_id,
                 quote_id=str(quote["quote_id"]),
@@ -574,6 +590,9 @@ class PaperTradingService:
                     str(pos_row["position_id"]),
                     new_remaining_tokens=int(pos_row["remaining_token_amount"]),
                 )
+            # Note: additional manual BUY without explicit protection_config NEVER expands existing protection scope!
+            if self._post_settle_hook is not None:
+                self._post_settle_hook(trade_row, pos_row)
 
         return PaperTradeConfirmResponse(
             trade=self.format_trade(trade_row),
@@ -619,12 +638,16 @@ class PaperTradingService:
             self._repo.finalize_claim(claim_id, status="CANCELED", error_detail="Position already closed")
             return None
 
-        sell_qty = min(int(claim["claimed_quantity_atomic"]), int(pos["remaining_token_amount"]))
+        sell_qty = min(
+            int(claim["claimed_quantity_atomic"]),
+            int(pos["remaining_token_amount"]),
+            int(plan.get("remaining_quantity_atomic") or 0),
+        )
         if sell_qty <= 0:
-            self._repo.finalize_claim(claim_id, status="CANCELED", error_detail="Zero sellable quantity")
+            self._repo.finalize_claim(claim_id, status="CANCELED", error_detail="Zero sellable authorized quantity")
             return None
 
-        # Fetch real read-only Jupiter quote (no fabricated fills!)
+        # Fetch real read-only Jupiter quote for the exact authorized sell_qty (no fabricated fills!)
         raw_quote = await self._jupiter.fetch_swap_quote(
             http_client,
             input_mint=str(pos["mint"]),
@@ -636,12 +659,22 @@ class PaperTradingService:
             self._repo.finalize_claim(claim_id, status="FAILED", error_detail="Jupiter quote unavailable for protective sell")
             return None
 
+        # Enforce user-authorized protective exit execution policy
+        plan_cfg = ProtectionConfig.model_validate(plan.get("config") or {})
         impact_pct = _extract_price_impact_pct(raw_quote)
+        if impact_pct is not None and impact_pct > float(plan_cfg.max_price_impact_pct):
+            self._repo.finalize_claim(
+                claim_id,
+                status="FAILED",
+                error_detail=f"Protective sell quote impact {impact_pct:.2f}% exceeds policy {plan_cfg.max_price_impact_pct:.2f}%",
+            )
+            return None
+
         fee_lam = int(self._config.PAPER_ESTIMATED_NETWORK_FEE_LAMPORTS)
         now_iso = _utc_now().isoformat()
 
-        # Cancellation & version boundary check inside atomic DB lock immediately before settlement
-        with self._repo.db._lock:
+        # Cancellation, quantity-change, & version boundary check inside a real DuckDB transaction
+        with self._repo.db.transaction():
             live_claim = self._repo.get_claim(claim_id)
             live_plan = self._repo.get_protection(str(claim["protection_id"]))
             live_pos = self._repo.get_position(str(claim["position_id"]))
@@ -663,10 +696,17 @@ class PaperTradingService:
                 return None
 
             live_rem = int(live_pos["remaining_token_amount"])
-            actual_qty = min(sell_qty, live_rem)
-            if actual_qty != sell_qty:
-                out_lamports = max(1, int(round(out_lamports * (actual_qty / sell_qty))))
+            live_auth_rem = int(live_plan.get("remaining_quantity_atomic") or 0)
+            if sell_qty > live_rem or sell_qty > live_auth_rem:
+                # Never proportionally scale a Jupiter quote; cancel claim so monitor re-quotes actual qty
+                self._repo.finalize_claim(
+                    claim_id,
+                    status="CANCELED",
+                    error_detail="Authorized or remaining quantity changed during quote retrieval; re-quote required",
+                )
+                return None
 
+            actual_qty = sell_qty
             trade_row, updated_pos = self._settle_locked(
                 account_id=str(live_pos["account_id"]),
                 side="SELL",
@@ -680,7 +720,7 @@ class PaperTradingService:
                 price_usd=current_price_usd or live_pos.get("last_valuation_price_usd"),
                 fee_lamports=fee_lam,
                 fee_known=True,
-                slippage_bps=int(self._config.PAPER_DEFAULT_MAX_SLIPPAGE_BPS),
+                slippage_bps=int(plan_cfg.max_slippage_bps),
                 price_impact_pct=impact_pct,
                 execution_authority="USER_PROTECTION",
                 authorized_by=str(live_plan["authorized_by"]),
@@ -713,17 +753,20 @@ class PaperTradingService:
                 state[rule_key] = rentry
 
             new_rem = int(updated_pos["remaining_token_amount"])
-            new_status = "FILLED" if new_rem <= 0 else "PARTIALLY_FILLED"
+            new_auth_rem = max(0, min(new_rem, live_auth_rem - actual_qty))
+            new_status = "FILLED" if (new_rem <= 0 or new_auth_rem <= 0) else "PARTIALLY_FILLED"
             self._repo.save_protection_runtime_state(
                 protection_id=str(live_plan["protection_id"]),
                 expected_config_version=int(live_plan["config_version"]),
                 status=new_status,
-                remaining_quantity_atomic=new_rem,
+                remaining_quantity_atomic=new_auth_rem,
                 peak_price_usd=live_plan.get("peak_price_usd"),
                 peak_net_pnl_pct=live_plan.get("peak_net_pnl_pct"),
                 state=state,
                 warnings=list(live_plan.get("warnings") or []),
             )
+            if self._post_settle_hook is not None:
+                self._post_settle_hook(trade_row, updated_pos)
 
         return self.format_trade(trade_row)
 
@@ -765,6 +808,7 @@ class PaperTradingService:
         if side == "BUY":
             sol_spent = int(input_amount_atomic)
             tok_received = int(output_amount_atomic)
+            # Cost basis includes known entry fee so closed realized PnL reconciles 1:1 with balance change
             total_debit = sol_spent + known_fee
             if total_debit > bal:
                 raise TradingError("Insufficient paper SOL balance at settlement.", status_code=400, code="INSUFFICIENT_BALANCE")
@@ -787,8 +831,8 @@ class PaperTradingService:
                 pid = str(existing["position_id"])
                 new_init_tok = int(existing["initial_token_amount"]) + tok_received
                 new_rem_tok = int(existing["remaining_token_amount"]) + tok_received
-                new_init_cost = int(existing["initial_cost_lamports"]) + sol_spent
-                new_rem_cost = int(existing["remaining_cost_lamports"]) + sol_spent
+                new_init_cost = int(existing["initial_cost_lamports"]) + total_debit
+                new_rem_cost = int(existing["remaining_cost_lamports"]) + total_debit
                 new_fees = int(existing["accumulated_fees_lamports"]) + known_fee
                 new_fee_status = "KNOWN" if (existing["fee_status"] == "KNOWN" and fee_known) else "UNKNOWN"
                 avg_sol = (new_rem_cost / LAMPORTS_PER_SOL) / max(new_rem_tok / scale, 1e-12)
@@ -852,8 +896,8 @@ class PaperTradingService:
                         tok_received,
                         price_usd,
                         entry_price_sol,
-                        sol_spent,
-                        sol_spent,
+                        total_debit,
+                        total_debit,
                         known_fee,
                         "KNOWN" if fee_known else "UNKNOWN",
                         price_usd,

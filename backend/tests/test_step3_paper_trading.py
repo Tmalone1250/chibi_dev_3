@@ -265,8 +265,9 @@ async def test_manual_paper_buy_partial_sell_full_close_and_restart_persistence(
         )
         assert sell1.position.status == "OPEN"
         assert sell1.position.remaining_token_amount == 50_000_000
-        assert sell1.position.remaining_cost_lamports == 500_000_000
-        assert sell1.trade.realized_pnl_lamports == (600_000_000 - 5_000) - 500_000_000
+        # Entry cost includes 5,000 lamport simulated entry fee -> 1,000,005,000 / 2 = 500,002,500
+        assert sell1.position.remaining_cost_lamports == 500_002_500
+        assert sell1.trade.realized_pnl_lamports == (600_000_000 - 5_000) - 500_002_500
 
         # 4. Full close remaining 100%
         q_sell2 = await svc.request_quote(

@@ -30,7 +30,7 @@ from chibi.clients.dexscreener import (
     select_pinned_dexscreener_pair,
 )
 from chibi.config import TerminalConfig
-from chibi.domain.pool_identity import is_valid_pool_address
+from chibi.domain.pool_identity import WSOL_MINT, is_valid_pool_address
 from chibi.trading.models import LAMPORTS_PER_SOL, ProtectionConfig
 from chibi.trading.repo import TradingRepository
 from chibi.trading.service import PaperTradingService
@@ -71,13 +71,17 @@ def compute_net_lifecycle_pnl_pct(
     current_value_lamports: int,
     estimated_exit_fee_lamports: int,
 ) -> float:
-    """Compute net lifecycle PnL % accounting for entry cost, realized exits, remaining value, and known fees."""
+    """Compute net lifecycle PnL % without double-counting fees.
+
+    initial_cost_lamports already includes entry fees, and realized_proceeds_lamports
+    already reflects net proceeds after prior sell fees; only the estimated exit fee
+    for the remaining tokens is deducted here.
+    """
     init_cost = int(pos.get("initial_cost_lamports") or 0)
     if init_cost <= 0:
         return 0.0
     realized_proceeds = int(pos.get("realized_proceeds_lamports") or 0)
-    acc_fees = int(pos.get("accumulated_fees_lamports") or 0)
-    net_value = realized_proceeds + int(current_value_lamports) - int(estimated_exit_fee_lamports) - acc_fees
+    net_value = realized_proceeds + int(current_value_lamports) - int(estimated_exit_fee_lamports)
     return round(((net_value - init_cost) / init_cost) * 100.0, 2)
 
 
@@ -110,8 +114,9 @@ def evaluate_protection_plan(
         return None
 
     rem_tokens = int(pos.get("remaining_token_amount") or 0)
-    init_tokens = int(pos.get("initial_token_amount") or rem_tokens)
-    if rem_tokens <= 0:
+    auth_rem_tokens = min(rem_tokens, int(plan.get("remaining_quantity_atomic") or 0))
+    init_tokens = int(plan.get("initial_quantity_atomic") or rem_tokens)
+    if rem_tokens <= 0 or auth_rem_tokens <= 0:
         return None
 
     cfg = ProtectionConfig.model_validate(plan.get("config") or {})
@@ -253,7 +258,7 @@ def evaluate_protection_plan(
                     rule_key="stop_loss",
                     target_id=None,
                     priority=1,
-                    sell_quantity_atomic=rem_tokens,
+                    sell_quantity_atomic=auth_rem_tokens,
                     reason=sl_reason,
                 )
             )
@@ -269,7 +274,7 @@ def evaluate_protection_plan(
                     rule_key="breakeven",
                     target_id=None,
                     priority=2,
-                    sell_quantity_atomic=rem_tokens,
+                    sell_quantity_atomic=auth_rem_tokens,
                     reason=f"Break-even triggered: net PnL {net_pnl_pct:.2f}% <= floor {cfg.breakeven.protected_net_return_pct:.2f}%.",
                 )
             )
@@ -287,7 +292,7 @@ def evaluate_protection_plan(
                     rule_key="trailing_stop_loss",
                     target_id=None,
                     priority=3,
-                    sell_quantity_atomic=rem_tokens,
+                    sell_quantity_atomic=auth_rem_tokens,
                     reason=f"Trailing stop loss triggered: {pullback:.2f}% pullback from peak ${pk:.6f}.",
                 )
             )
@@ -305,7 +310,7 @@ def evaluate_protection_plan(
                     rule_key="trailing_take_profit",
                     target_id=None,
                     priority=4,
-                    sell_quantity_atomic=rem_tokens,
+                    sell_quantity_atomic=auth_rem_tokens,
                     reason=f"Trailing take profit triggered: {pullback:.2f}% pullback from post-activation peak ${pk:.6f}.",
                 )
             )
@@ -326,9 +331,9 @@ def evaluate_protection_plan(
             else current_price_usd >= t.trigger_value
         )
         if hit:
-            basis_qty = init_tokens if t.quantity_basis == "ORIGINAL" else rem_tokens
-            qty = rem_tokens if t.sell_pct >= 100.0 else max(1, int(math.floor(basis_qty * (t.sell_pct / 100.0))))
-            qty = min(qty, rem_tokens)
+            basis_qty = init_tokens if t.quantity_basis == "ORIGINAL" else auth_rem_tokens
+            qty = auth_rem_tokens if t.sell_pct >= 100.0 else max(1, int(math.floor(basis_qty * (t.sell_pct / 100.0))))
+            qty = min(qty, auth_rem_tokens)
             candidates.append(
                 ProtectionTrigger(
                     protection_id=plan["protection_id"],
@@ -343,12 +348,12 @@ def evaluate_protection_plan(
             )
             break
 
-    # Persist version-bound runtime state (HWM, arming, warnings)
+    # Persist version-bound runtime state (preserving authorized remaining quantity without expanding it)
     saved = repo.save_protection_runtime_state(
         protection_id=plan["protection_id"],
         expected_config_version=expected_ver,
         status=plan["status"],
-        remaining_quantity_atomic=rem_tokens,
+        remaining_quantity_atomic=auth_rem_tokens,
         peak_price_usd=peak_px,
         peak_net_pnl_pct=peak_net,
         state=state,
@@ -431,7 +436,15 @@ class PositionProtectionMonitor:
                 self._last_tick_at = now_iso
                 return {"valued": 0, "alerts_triggered": 0, "protections_executed": 0}
 
+            fetch_started = time.time()
             pairs = await fetch_dexscreener_pairs_batched(http_client, self._config, mints)
+            jup_sol_prices: dict[str, float] = {}
+            try:
+                jup_sol_prices, _ = await self._trading._jupiter.fetch_prices_in_sol(http_client, mints)
+            except Exception:
+                jup_sol_prices = {}
+            fetch_elapsed = max(0.0, time.time() - fetch_started)
+
             prices_by_mint: dict[str, float] = {}
             valued = 0
             executed = 0
@@ -440,30 +453,39 @@ class PositionProtectionMonitor:
                 mint = str(pos["mint"])
                 pair_addr = str(pos.get("pair_address") or "").strip()
                 pair = None
+                price_source = "unavailable"
                 if is_valid_pool_address(pair_addr, mint):
                     pair, status = select_pinned_dexscreener_pair(pairs, mint=mint, pair_address=pair_addr)
-                    if status not in ("MATCHED", "INCOMPLETE_DATA"):
+                    if status in ("MATCHED", "INCOMPLETE_DATA"):
+                        price_source = "dexscreener_pinned_pair"
+                    else:
                         pair = None
                 else:
                     pair = select_best_solana_pair(pairs, mint)
+                    if pair is not None:
+                        price_source = "dexscreener_best_pair"
 
                 if not pair:
                     continue
                 px_usd = float(pair.get("priceUsd") or 0.0)
-                px_native = float(pair.get("priceNative") or 0.0)
                 liq_usd = float((pair.get("liquidity") or {}).get("usd") or 0.0)
                 if px_usd <= 0:
                     continue
                 prices_by_mint[mint] = px_usd
 
+                # Reliable SOL-denominated valuation: Jupiter Price v3 SOL price, or DexScreener priceNative
+                # ONLY when quoteToken.address is verified WSOL. Never estimate from historical entry USD ratios.
                 rem_tok = int(pos["remaining_token_amount"])
                 dec = int(pos.get("token_decimals") or 6)
                 val_lamports: Optional[int] = None
-                if px_native > 0:
-                    val_lamports = int(round((rem_tok / (10**dec)) * px_native * LAMPORTS_PER_SOL))
-                elif pos.get("entry_price_usd") and pos.get("entry_price_sol") and float(pos["entry_price_usd"]) > 0:
-                    ratio = px_usd / float(pos["entry_price_usd"])
-                    val_lamports = int(round(int(pos["remaining_cost_lamports"]) * ratio))
+                sol_per_token = jup_sol_prices.get(mint)
+                if sol_per_token is not None and sol_per_token > 0:
+                    val_lamports = int(round((rem_tok / (10**dec)) * sol_per_token * LAMPORTS_PER_SOL))
+                else:
+                    quote_addr = str((pair.get("quoteToken") or {}).get("address") or "").strip()
+                    px_native = float(pair.get("priceNative") or 0.0)
+                    if quote_addr == WSOL_MINT and px_native > 0:
+                        val_lamports = int(round((rem_tok / (10**dec)) * px_native * LAMPORTS_PER_SOL))
 
                 self._repo.update_position_valuation(
                     str(pos["position_id"]),
@@ -475,6 +497,8 @@ class PositionProtectionMonitor:
 
                 plan = self._repo.get_protection_for_position(str(pos["position_id"]))
                 if plan and plan["status"] in ("ACTIVE", "PARTIALLY_FILLED"):
+                    # Only treat observation age as known when we have a live 200 valuation with verified SOL value
+                    obs_age_s: Optional[float] = round(fetch_elapsed, 2) if val_lamports is not None else None
                     trigger = evaluate_protection_plan(
                         repo=self._repo,
                         pos=pos,
@@ -482,8 +506,8 @@ class PositionProtectionMonitor:
                         current_price_usd=px_usd,
                         current_value_lamports=val_lamports,
                         current_liquidity_usd=liq_usd,
-                        observation_age_seconds=0.0,
-                        price_source="dexscreener_pinned_pair",
+                        observation_age_seconds=obs_age_s,
+                        price_source=price_source,
                         config=self._config,
                         now_dt=now_dt,
                     )
@@ -495,6 +519,7 @@ class PositionProtectionMonitor:
                             rule_key=trigger.rule_key,
                             target_id=trigger.target_id,
                             requested_quantity_atomic=trigger.sell_quantity_atomic,
+                            trigger_evidence=trigger.reason,
                             now=now_dt,
                         )
                         if claim is not None:
